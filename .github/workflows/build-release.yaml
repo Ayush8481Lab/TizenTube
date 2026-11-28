@@ -70,8 +70,8 @@ jobs:
               p = os.path.join(root, rel)
               s = open(p, encoding='utf-8').read()
               for a, b in pairs:
-                  if a not in s:
-                      print('::error::pattern not found in %s: %r' % (rel, a))
+                  if s.count(a) != 1:
+                      print('::error::pattern must occur exactly once in %s (found %d): %r' % (rel, s.count(a), a))
                       sys.exit(1)
                   s = s.replace(a, b)
               open(p, 'w', encoding='utf-8').write(s)
@@ -83,18 +83,106 @@ jobs:
                '/* TizenTube entry intentionally removed from YouTube settings */'),
           ])
 
-          # 2) Player settings: "with TizenTube" -> "Ayush@8481"
-          patch('resolveCommand.js', [
-              ("t('player.withTizenTube')", "'Ayush@8481'"),
-          ])
-
-          # 3) Defaults
+          # 2) Defaults: no welcome toast, "Who's watching" menu on
           patch('config.js', [
-              ("sponsorBlockManualSkips: ['intro', 'outro', 'filler'],", "sponsorBlockManualSkips: [],"),
               ("  enableWhoIsWatchingMenu: false,", "  enableWhoIsWatchingMenu: true,"),
               ("showWelcomeToast: true,", "showWelcomeToast: false,"),
-              ("enableHideEndScreenCards: false,", "enableHideEndScreenCards: true,"),
           ])
+
+          # 3) Player settings popup: branding text + 3 new toggle items
+          patch('resolveCommand.js', [
+              ("t('player.withTizenTube')", "'Ayush@8481'"),
+              ("cmd?.openPopupAction?.uniqueId === 'playback-settings') {",
+               "cmd?.openPopupAction?.uniqueId === 'playback-settings' && !cmd.__ttPatched) {"),
+              ("} else if (cmd?.watchEndpoint?.videoId) {",
+               "addPlayerSponsorItems(cmd);\n"
+               "                    cmd.__ttPatched = true;\n"
+               "                    window.__ttPlaybackCmd = cmd;\n"
+               "                } else if (cmd?.watchEndpoint?.videoId) {"),
+              ("        case 'SCREEN_OFF':",
+               "        case 'TT_PLAYER_TOGGLE':\n"
+               "            ttPlayerToggle(parameters);\n"
+               "            break;\n"
+               "        case 'SCREEN_OFF':"),
+          ])
+
+          extra = r'''
+
+          // ---- Android build: extra toggles in the player settings popup ----
+          const TT_PLAYER_TOGGLES = [
+              {
+                  id: 'sb', title: 'Block Sponsors', icon: 'MONEY_HAND',
+                  get: () => !!configRead('enableSponsorBlock'),
+                  set: (v) => configWrite('enableSponsorBlock', v)
+              },
+              {
+                  // ticked = intro/outro are skipped automatically, unticked = "Skip" button is shown
+                  id: 'auto', title: 'Auto skip intro and outro', icon: 'PLAY_CIRCLE',
+                  get: () => {
+                      const m = configRead('sponsorBlockManualSkips') || [];
+                      return !m.includes('intro') && !m.includes('outro');
+                  },
+                  set: (v) => {
+                      const m = (configRead('sponsorBlockManualSkips') || []).filter(x => x !== 'intro' && x !== 'outro');
+                      if (!v) m.push('intro', 'outro');
+                      configWrite('sponsorBlockManualSkips', m);
+                  }
+              },
+              {
+                  id: 'end', title: 'Hide endscreens', icon: 'VISIBILITY_OFF',
+                  get: () => !!configRead('enableHideEndScreenCards'),
+                  set: (v) => configWrite('enableHideEndScreenCards', v)
+              }
+          ];
+
+          function ttItemTitle(item) {
+              return item && item.compactLinkRenderer && item.compactLinkRenderer.title && item.compactLinkRenderer.title.simpleText;
+          }
+
+          function ttToggleItem(def) {
+              return buttonItem(
+                  { title: def.title },
+                  { icon: def.icon, secondaryIcon: def.get() ? 'CHECK_BOX' : 'CHECK_BOX_OUTLINE_BLANK' },
+                  [{ customAction: { action: 'TT_PLAYER_TOGGLE', parameters: def.id } }]
+              );
+          }
+
+          function ttPlayerList(cmd) {
+              return cmd.openPopupAction.popup.overlaySectionRenderer.overlay.overlayTwoPanelRenderer
+                  .actionPanel.overlayPanelRenderer.content.overlayPanelItemListRenderer;
+          }
+
+          // Mini Player -> [Block Sponsors] [Auto skip intro and outro] ... [Hide endscreens] -> Turn off screen
+          function addPlayerSponsorItems(cmd) {
+              const items = ttPlayerList(cmd).items;
+              const mp = items.findIndex(i => ttItemTitle(i) === t('player.miniPlayer'));
+              const at = mp >= 0 ? mp + 1 : Math.min(3, items.length);
+              items.splice(at, 0, ttToggleItem(TT_PLAYER_TOGGLES[0]), ttToggleItem(TT_PLAYER_TOGGLES[1]));
+              const so = items.findIndex(i => ttItemTitle(i) === t('player.screenOff'));
+              items.splice(so >= 0 ? so : at + 2, 0, ttToggleItem(TT_PLAYER_TOGGLES[2]));
+          }
+
+          function ttPlayerToggle(id) {
+              const def = TT_PLAYER_TOGGLES.find(d => d.id === id);
+              const base = window.__ttPlaybackCmd;
+              if (!def || !base) return;
+              def.set(!def.get());
+              const list = ttPlayerList(base);
+              list.items.forEach((it, idx) => {
+                  const d = TT_PLAYER_TOGGLES.find(x => x.title === ttItemTitle(it));
+                  if (!d) return;
+                  it.compactLinkRenderer.secondaryIcon = { iconType: d.get() ? 'CHECK_BOX' : 'CHECK_BOX_OUTLINE_BLANK' };
+                  if (d.id === id) list.selectedIndex = idx;
+              });
+              // re-render the same popup in place so the checkbox updates
+              const upd = { openPopupAction: Object.assign({}, base.openPopupAction, { shouldMatchUniqueId: true, updateAction: true }) };
+              upd.__ttPatched = true;
+              resolveCommand(upd);
+          }
+          '''
+          with open(os.path.join(root, 'resolveCommand.js'), 'a', encoding='utf-8') as f:
+              f.write(extra)
+          print('appended player toggle helpers')
           PY
 
       - name: Build TizenTube userscript (mods -> dist/userScript.js)
@@ -353,15 +441,13 @@ jobs:
               // One-time preference defaults, forced on first run of this build (also on existing installs).
               // Bump the marker (tt-android-prefs-vN) to force them again.
               private static final String PREFS_JS =
-                      "try{var K='ytaf-configuration',M='tt-android-prefs-v2';"
+                      "try{var K='ytaf-configuration',M='tt-android-prefs-v3';"
                               + "if(!localStorage[M]){var c={};try{c=JSON.parse(localStorage[K])||{};}catch(e){}"
                               + "c.showWelcomeToast=false;"
                               + "c.enableWhoIsWatchingMenu=true;"
-                              + "c.enableSponsorBlock=true;"
-                              + "c.enableSponsorBlockIntro=true;"
-                              + "c.enableSponsorBlockOutro=true;"
-                              + "c.sponsorBlockManualSkips=[];"   // empty = intro/outro are skipped automatically
-                              + "c.enableHideEndScreenCards=true;"
+                              + "c.enableSponsorBlock=true;"                              // "Block Sponsors" ticked
+                              + "c.sponsorBlockManualSkips=['intro','outro','filler'];"   // auto skip intro/outro unticked -> Skip button
+                              + "c.enableHideEndScreenCards=false;"                       // "Hide endscreens" unticked
                               + "localStorage[K]=JSON.stringify(c);localStorage[M]='1';}}catch(e){}";
 
               // Snapshot of "where am I": URL + focused element + its position.
