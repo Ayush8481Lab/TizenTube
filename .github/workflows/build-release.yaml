@@ -531,7 +531,7 @@ jobs:
               private static final long SPLASH_HOLD_MAX_MS = 15000;
 
               // Any request whose URL contains this is answered with assets/wordmark.png instead (see shouldInterceptRequest)
-              private static final String WORDMARK_MATCH = "/wordmark/fullcolor_white_42_v3_2x.png";
+              private static final String WORDMARK_MATCH = "/wordmark/fullcolor_white_57_2x_v2.png";
 
               // ---- User-Agent presets (chosen at build time: UA_KEY) ----
               private static final String UA_TV =
