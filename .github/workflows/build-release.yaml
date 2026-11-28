@@ -225,6 +225,7 @@ jobs:
           mkdir -p $P/app/src/main/res/values
           mkdir -p $P/app/src/main/res/mipmap-xxxhdpi
           mkdir -p $P/app/src/main/res/drawable-xhdpi
+          mkdir -p $P/app/src/main/res/raw
 
           cat > $P/settings.gradle <<'EOF_SETTINGS'
           pluginManagement {
@@ -268,11 +269,12 @@ jobs:
           def verCode    = (project.findProperty('verCode') ?: '1').toString().toInteger()
 
           android {
+              // Java/R/BuildConfig package stays com.local.tizentube; the installed package id is applicationId below
               namespace 'com.local.tizentube'
               compileSdk 34
 
               defaultConfig {
-                  applicationId 'com.local.tizentube'
+                  applicationId 'youtube.ayush8481'
                   minSdk 21
                   targetSdk 34
                   versionCode verCode
@@ -335,19 +337,31 @@ jobs:
                   android:allowBackup="false"
                   android:icon="@mipmap/ic_launcher"
                   android:banner="@drawable/banner"
-                  android:label="TizenTube"
+                  android:label="You Tube"
                   android:hardwareAccelerated="true"
                   android:theme="@style/AppTheme">
 
+                  <!-- icon + banner + label are repeated on the activity: Fire OS / Android TV launchers read
+                       the launcher ACTIVITY first, and fall back to the square icon if no banner is found there -->
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
+                      android:label="You Tube"
+                      android:icon="@mipmap/ic_launcher"
+                      android:banner="@drawable/banner"
                       android:launchMode="singleTask"
                       android:screenOrientation="sensorLandscape"
                       android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density">
+
+                      <!-- phone / tablet launcher (square icon) -->
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+
+                      <!-- TV launcher (Fire TV / Android TV): uses the 16:9 banner -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
                       </intent-filter>
                   </activity>
@@ -407,6 +421,7 @@ jobs:
           import android.widget.FrameLayout;
           import android.widget.TextView;
           import android.widget.Toast;
+          import android.widget.VideoView;
 
           import androidx.webkit.WebViewCompat;
           import androidx.webkit.WebViewFeature;
@@ -465,6 +480,10 @@ jobs:
               private WebView web;
               private TextView capBtn;
 
+              // native splash video (res/raw/splash.mp4, ~3.8 s) shown on top of the WebView
+              private VideoView splash;
+              private boolean splashDone = false;
+
               private String bootJs;
               private String capJs;
               private boolean docStartInjected = false;
@@ -508,6 +527,9 @@ jobs:
 
                   goImmersive();
                   web.loadUrl(START_URL);
+
+                  // added last so it sits on top of everything; the page loads behind it
+                  playSplash();
               }
 
               @Override
@@ -527,6 +549,10 @@ jobs:
               @Override
               protected void onDestroy() {
                   ui.removeCallbacksAndMessages(null);
+                  if (splash != null) {
+                      try { splash.stopPlayback(); } catch (Throwable ignored) { }
+                      splash = null;
+                  }
                   if (web != null) {
                       root.removeView(web);
                       web.destroy();
@@ -549,6 +575,45 @@ jobs:
                                   | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                                   | View.SYSTEM_UI_FLAG_FULLSCREEN
                                   | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+              }
+
+              // ------------------------------------------------------------------ splash video
+
+              private void playSplash() {
+                  try {
+                      splash = new VideoView(this);
+                      splash.setZOrderOnTop(true);
+                      FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER);
+                      root.addView(splash, lp);
+                      splash.setVideoURI(Uri.parse("android.resource://" + getPackageName() + "/" + R.raw.splash));
+                      splash.setOnPreparedListener(mp -> mp.setLooping(false));
+                      // plays to the very end (about 3.8 s), then the app is revealed
+                      splash.setOnCompletionListener(mp -> endSplash());
+                      splash.setOnErrorListener((mp, what, extra) -> {
+                          Log.w(TAG, "splash error " + what + "/" + extra);
+                          endSplash();
+                          return true;
+                      });
+                      splash.start();
+                      // safety net only (video is ~3.8 s); never leaves the app stuck on the splash
+                      ui.postDelayed(this::endSplash, 10000);
+                  } catch (Throwable t) {
+                      Log.w(TAG, "splash failed", t);
+                      endSplash();
+                  }
+              }
+
+              private void endSplash() {
+                  if (splashDone) return;
+                  splashDone = true;
+                  if (splash != null) {
+                      try { splash.stopPlayback(); } catch (Throwable ignored) { }
+                      try { root.removeView(splash); } catch (Throwable ignored) { }
+                      splash = null;
+                  }
+                  if (web != null) web.requestFocus();
+                  goImmersive();
               }
 
               // ------------------------------------------------------------------ WebView
@@ -696,6 +761,8 @@ jobs:
                           + "try{\n"
                           + fix
                           + "\n}catch(e){try{TTAndroid.log('fix.js failed: '+e)}catch(_){}}}"
+                          // inject the CSS immediately (at document start) so the web splash (#loader) never shows
+                          + "addCss();"
                           + "if(document.body){run();return;}"
                           + "var mo=new MutationObserver(function(){if(document.body){mo.disconnect();run();}});"
                           + "mo.observe(document,{childList:true,subtree:true});"
@@ -749,6 +816,9 @@ jobs:
 
               @Override
               public boolean dispatchKeyEvent(KeyEvent e) {
+                  // splash is playing: swallow every key so it always plays to the end
+                  if (splash != null && !splashDone) return true;
+
                   int k = e.getKeyCode();
                   boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
 
@@ -813,7 +883,8 @@ jobs:
 
               @Override
               public void onBackPressed() {
-                  // Touch / gesture back
+                  // Touch / gesture back (ignored while the splash plays)
+                  if (splash != null && !splashDone) return;
                   handleBack();
               }
 
@@ -1222,6 +1293,21 @@ jobs:
             background-color: #000 !important;
           }
 
+          /* 0b) Turn OFF YouTube's built-in web splash (the base64 PNG inside div#loader.splash-screen-loader).
+                 The native splash video in the app replaces it. */
+          #loader,
+          .splash-screen-loader {
+            display: none !important;
+            background-image: none !important;
+          }
+
+          /* 0c) Welcome screen wordmark: replace fullcolor_white_96px.png with the Premium truncated wordmark */
+          .t6OPnf {
+            background-image: url("https://www.gstatic.com/youtube/img/branding/livingroom/premium/wordmark_truncated/fullcolor_white_57_2x_v2.png") !important;
+            background-size: contain !important;
+            background-repeat: no-repeat !important;
+          }
+
           /* 1) Seek bar: preloaded/buffered part -> light white (was dark grey) */
           ytlr-progress-bar .tkZjRe,
           ytlr-progress-bar .dySudf > div:first-child {
@@ -1256,23 +1342,74 @@ jobs:
           }
           EOF_CSS
 
+      - name: Download splash video (bundled into the APK)
+        run: |
+          set -e
+          V=android-app/app/src/main/res/raw/splash.mp4
+          mkdir -p "$(dirname "$V")"
+          curl -fL --retry 5 --retry-delay 3 -o "$V" \
+            "https://raw.githubusercontent.com/Ayush8481Lab/Mm/refs/heads/main/vidssave.com%2028%20November%202026%20720P.mp4"
+          SZ=$(stat -c%s "$V")
+          echo "splash.mp4 size: $SZ bytes"
+          if [ "$SZ" -lt 50000 ]; then
+            echo "::error::Splash video download looks wrong (too small). Is the repo public and the URL correct?"
+            head -c 300 "$V" || true
+            exit 1
+          fi
+          (command -v ffprobe >/dev/null 2>&1 && ffprobe -v error -show_entries format=duration:stream=codec_name,width,height -of default=nw=1 "$V") || true
+
       - name: Add userscript and icons
         run: |
           set -e
           P=android-app/app/src/main
           cp "$TT_ROOT/dist/userScript.js" $P/assets/userScript.js
           command -v convert >/dev/null 2>&1 || (sudo apt-get update -y && sudo apt-get install -y imagemagick)
-          if [ -f "$TT_ROOT/standalone/icon.png" ]; then
+
+          UA="Mozilla/5.0 (X11; Linux x86_64) TizenTubeBuild/1.0"
+          SQUARE_URL="https://thumb.wikimedia.org/wikipedia/commons/thumb/0/09/YouTube_full-color_icon_%282017%29.svg/3840px-YouTube_full-color_icon_%282017%29.svg.png"
+          LAND_URL="https://www.gstatic.com/youtube/img/promos/growth/YTP_logo_social_1200x630.png"
+
+          curl -fsSL --retry 4 --retry-delay 3 -A "$UA" -o "$RUNNER_TEMP/square.png" "$SQUARE_URL" || echo "::warning::square logo download failed"
+          curl -fsSL --retry 4 --retry-delay 3 -A "$UA" -o "$RUNNER_TEMP/landscape.png" "$LAND_URL" || echo "::warning::landscape logo download failed"
+
+          # ---------- square launcher icon (192x192, logo centred, transparent padding) ----------
+          if [ -s "$RUNNER_TEMP/square.png" ] && identify "$RUNNER_TEMP/square.png" >/dev/null 2>&1; then
+            convert "$RUNNER_TEMP/square.png" -background none -trim +repage \
+              -resize 172x172 -gravity center -extent 192x192 "PNG32:$P/res/mipmap-xxxhdpi/ic_launcher.png"
+          elif [ -f "$TT_ROOT/standalone/icon.png" ]; then
             convert "$TT_ROOT/standalone/icon.png" -resize 192x192 $P/res/mipmap-xxxhdpi/ic_launcher.png
           else
-            convert -size 192x192 xc:'#cc0000' -gravity center -fill white -pointsize 90 -annotate 0 'TT' $P/res/mipmap-xxxhdpi/ic_launcher.png
+            convert -size 192x192 xc:'#cc0000' -gravity center -fill white -pointsize 90 -annotate 0 'YT' $P/res/mipmap-xxxhdpi/ic_launcher.png
           fi
-          if [ -f "$TT_ROOT/standalone/icon_16b9.png" ]; then
-            convert "$TT_ROOT/standalone/icon_16b9.png" -resize 320x180! $P/res/drawable-xhdpi/banner.png
-          else
-            convert -size 320x180 xc:'#cc0000' -gravity center -fill white -pointsize 60 -annotate 0 'TizenTube' $P/res/drawable-xhdpi/banner.png
+
+          # ---------- landscape TV banner (16:9, fully opaque, filled edge to edge) ----------
+          LAND_SRC=""
+          if [ -s "$RUNNER_TEMP/landscape.png" ] && identify "$RUNNER_TEMP/landscape.png" >/dev/null 2>&1; then
+            LAND_SRC="$RUNNER_TEMP/landscape.png"
+          elif [ -f "$TT_ROOT/standalone/icon_16b9.png" ]; then
+            LAND_SRC="$TT_ROOT/standalone/icon_16b9.png"
           fi
-          ls -lh $P/assets $P/res/mipmap-xxxhdpi $P/res/drawable-xhdpi
+
+          mkbanner() {  # $1 = drawable dir, $2 = width, $3 = height
+            d="$P/res/$1"; mkdir -p "$d"
+            if [ -n "$LAND_SRC" ]; then
+              # "^" = scale to COVER, then centre-crop to exact 16:9 -> no blank side space
+              convert "$LAND_SRC" -background black -alpha remove -alpha off \
+                -resize "${2}x${3}^" -gravity center -extent "${2}x${3}" "PNG24:$d/banner.png"
+            else
+              convert -size "${2}x${3}" xc:'#cc0000' -gravity center -fill white \
+                -pointsize "$(( $3 / 3 ))" -annotate 0 'YouTube' "PNG24:$d/banner.png"
+            fi
+          }
+          # one banner per density so Fire OS (tvdpi / hdpi) never has to guess or fall back to the icon
+          mkbanner drawable-mdpi    160  90
+          mkbanner drawable-hdpi    240 135
+          mkbanner drawable-tvdpi   320 180
+          mkbanner drawable-xhdpi   320 180
+          mkbanner drawable-xxhdpi  480 270
+          mkbanner drawable-xxxhdpi 640 360
+
+          ls -lh $P/assets $P/res/mipmap-xxxhdpi $P/res/drawable-* $P/res/raw
 
       - name: Prepare signing key
         run: |
