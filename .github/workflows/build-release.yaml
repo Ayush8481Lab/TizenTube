@@ -535,8 +535,12 @@ jobs:
               /** Wraps the built TizenTube bundle so it runs once, as soon as <body> exists. */
               private String buildBootJs() {
                   String bundle = readAsset("userScript.js");
+                  String css = jsString(readAsset("custom.css"));
                   return "(function(){if(window.__ttBoot)return;window.__ttBoot=1;"
-                          + "function run(){if(window.__ttRan)return;window.__ttRan=1;try{\n"
+                          + "function addCss(){try{if(document.getElementById('tt-custom-css'))return;"
+                          + "var s=document.createElement('style');s.id='tt-custom-css';s.textContent=" + css + ";"
+                          + "(document.head||document.documentElement).appendChild(s);}catch(e){}}"
+                          + "function run(){if(window.__ttRan)return;window.__ttRan=1;addCss();setInterval(addCss,2000);try{\n"
                           + bundle
                           + "\n}catch(e){try{TTAndroid.log('TizenTube init failed: '+e)}catch(_){}}}"
                           + "if(document.body){run();return;}"
@@ -544,6 +548,23 @@ jobs:
                           + "mo.observe(document,{childList:true,subtree:true});"
                           + "document.addEventListener('DOMContentLoaded',run);"
                           + "})();";
+              }
+
+              private static String jsString(String in) {
+                  StringBuilder sb = new StringBuilder("\"");
+                  for (int i = 0; i < in.length(); i++) {
+                      char c = in.charAt(i);
+                      switch (c) {
+                          case '\\': sb.append("\\\\"); break;
+                          case '"': sb.append("\\\""); break;
+                          case '\n': sb.append("\\n"); break;
+                          case '\r': break;
+                          case '\u2028': sb.append("\\u2028"); break;
+                          case '\u2029': sb.append("\\u2029"); break;
+                          default: sb.append(c);
+                      }
+                  }
+                  return sb.append('"').toString();
               }
 
               private String readAsset(String name) {
@@ -964,6 +985,38 @@ jobs:
             }
           })();
           EOF_CAP
+
+          cat > $P/app/src/main/assets/custom.css <<'EOF_CSS'
+          /* ===== TizenTube Android - custom UI tweaks (edit freely) ===== */
+
+          /* 1) Seek bar: preloaded/buffered part -> light white (was dark grey) */
+          ytlr-progress-bar .tkZjRe,
+          ytlr-progress-bar .dySudf > div:first-child {
+            background-color: rgba(255, 255, 255, 0.55) !important;
+          }
+
+          /* 2) Like / Dislike / Comments / Save  and  CC / Settings groups -> liquid glass
+                (same look as Play / Previous / Next: 10% white + thin inset highlight) */
+          ytlr-player-actions-container .clJQEe,
+          ytlr-player-actions-container .CASnIc > div {
+            background-color: rgba(255, 255, 255, 0.1) !important;
+            box-shadow: inset 0 0.8px 0 rgba(255, 255, 255, 0.1) !important;
+            -webkit-backdrop-filter: blur(6px);
+            backdrop-filter: blur(6px);
+          }
+
+          /* 3) "Now playing" card: remove black cover + use YouTube's equalizer image */
+          ytlr-thumbnail-overlay-now-playing-renderer {
+            background: transparent !important;
+            background-color: transparent !important;
+          }
+          ytlr-thumbnail-overlay-now-playing-renderer ytlr-equalizer {
+            background: url("https://www.gstatic.com/ytlr/img/equalizer.webp") center / contain no-repeat !important;
+          }
+          ytlr-thumbnail-overlay-now-playing-renderer ytlr-equalizer > * {
+            display: none !important;
+          }
+          EOF_CSS
 
       - name: Add userscript and icons
         run: |
