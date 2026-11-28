@@ -8,7 +8,7 @@ name: Build TizenTube Android APK
 # Android refuses two apps with one package id and different signatures: remove the original first:
 #   adb shell pm uninstall -k --user 0 com.google.android.youtube.tv
 #
-# Switches in MainActivity.java:  KEEP_WARM, KEEP_ALIVE_SERVICE, SNAPSHOT_INSTEAD_OF_SPLASH, SPLASH_MIN_MS.
+# Switches in MainActivity.java:  KEEP_WARM, KEEP_ALIVE_SERVICE (instant reopen while the app is kept in memory).
 # MINIFY_USERSCRIPT below: "0" skips minifying userScript.js.
 
 on:
@@ -463,12 +463,12 @@ jobs:
           import android.graphics.Color;
           import android.media.MediaCodecInfo;
           import android.media.MediaCodecList;
+          import android.media.MediaPlayer;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
-          import android.os.SystemClock;
           import android.view.Gravity;
           import android.view.KeyEvent;
           import android.view.View;
@@ -488,8 +488,6 @@ jobs:
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import android.widget.FrameLayout;
-          import android.widget.ImageView;
-          import android.widget.ProgressBar;
           import android.widget.Toast;
           import android.widget.VideoView;
 
@@ -526,24 +524,8 @@ jobs:
               //         open becomes a full cold start. Costs some RAM and shows a silent notification.
               private static final boolean KEEP_ALIVE_SERVICE = true;
 
-              // The splash goes away as soon as YouTube is on screen, but never earlier than this (ms from start).
-              // If YouTube is slower than the video, the video's last frame stays (no black gap).
-              // 3800 = always play the whole video, 0 = leave as soon as YouTube is ready.
-              private static final long SPLASH_MIN_MS = 1200;
-
-              // true  = the app saves a picture of the first YouTube screen into its private storage. Every later start
-              //         (even after the TV was switched off) shows that picture INSTANTLY while the real page loads behind
-              //         it, then fades to the live page. The splash video plays only on the very first start.
-              // false = the splash video plays on every cold start.
-              private static final boolean SNAPSHOT_INSTEAD_OF_SPLASH = true;
-              private static final String SNAP_FILE = "last_screen.jpg";
-
-              // "is this a good screen to remember?"  (not a video / player screen, UI is up)
-              private static final String CAPTURE_OK_JS =
-                      "(function(){try{if(location.href.indexOf('/watch')>=0)return 0;"
-                              + "var v=document.getElementsByTagName('video');"
-                              + "for(var i=0;i<v.length;i++){if(v[i].readyState>=2)return 0;}"
-                              + "return document.querySelector('.zylon-focus')?1:0;}catch(e){return 0;}})()";
+              // The splash video plays completely on every start while YouTube loads behind it. If YouTube is not on
+              // screen yet when the video ends, the video's last frame stays (no black gap) until it is.
 
               // Splash safety net: the splash is removed after this long, whatever happens.
               private static final long SPLASH_HOLD_MAX_MS = 15000;
@@ -591,11 +573,8 @@ jobs:
               private VideoView splash;
               private boolean splashDone = false;
               private boolean videoDone = false;     // the video itself has finished (its last frame stays on screen)
-              private long splashStart = 0;
-              private ImageView snapView;            // saved picture of the last start, shown while a cold start loads
-              private View snapSpinner;
-              private boolean snapScheduled = false;
-              private volatile boolean captureBusy = false;
+              private boolean webStarted = false;
+              private boolean bootJsReady = false;
               private boolean pageReady = false;     // YouTube UI is really rendered (reported by fix.js) or the offline page is up
 
               // boot script is built on a worker thread while the WebView is being created
@@ -621,19 +600,11 @@ jobs:
                   root.setBackgroundColor(Color.BLACK);
                   setContentView(root);
 
-                  // 1) cover the screen at once: the saved picture of the last start, or (first start) the splash video
-                  if (!(SNAPSHOT_INSTEAD_OF_SPLASH && showSnapshot(getIntent()))) playSplash();
+                  // 1) splash video first, so it is the first thing on screen
+                  playSplash();
 
-                  // 2) worker threads: build the boot script (assets + cached decoder caps) and warm up DNS.
-                  //    They run in parallel with the (heavy) WebView creation below.
+                  // 2) worker threads: build the boot script and warm up DNS (they need no UI thread)
                   startBootWorker();
-
-                  // 3) WebView (index 0 = below the splash surface)
-                  web = new WebView(this);
-                  web.setBackgroundColor(Color.BLACK);
-                  root.addView(web, 0, new FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                  setupWebView();
 
                   goImmersive();
                   startKeepAlive();
@@ -642,6 +613,22 @@ jobs:
                   // Handled in onBootReady() as soon as the worker is done.
                   launchIntent = getIntent();
                   setIntent(new Intent(Intent.ACTION_MAIN));   // a later recreate() must not replay the request
+
+                  // 3) Creating the WebView blocks the UI thread for a while. It starts as soon as the splash video has put its
+                  //    first frame on screen (so the video never starts late), or after 700 ms at the latest.
+                  ui.postDelayed(this::startWeb, 700);
+              }
+
+              /** UI thread. Creates the WebView (below the splash) and starts loading as soon as the boot script is ready. */
+              private void startWeb() {
+                  if (webStarted || destroyed) return;
+                  webStarted = true;
+                  web = new WebView(this);
+                  web.setBackgroundColor(Color.BLACK);
+                  root.addView(web, 0, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  setupWebView();
+                  maybeStartLoad();
               }
 
               @Override
@@ -725,10 +712,17 @@ jobs:
                   }
               }
 
-              /** UI thread. Boot script is ready: register it, then start loading YouTube. */
+              /** UI thread. Boot script is ready. */
               private void onBootReady(String js) {
-                  if (destroyed || web == null) return;
+                  if (destroyed) return;
                   bootJs = js == null ? "" : js;
+                  bootJsReady = true;
+                  maybeStartLoad();
+              }
+
+              /** Runs once both are there: the WebView and the boot script. */
+              private void maybeStartLoad() {
+                  if (destroyed || bootReady || !bootJsReady || web == null) return;
                   installBootScript();
                   bootReady = true;
                   Intent in = launchIntent;
@@ -751,7 +745,6 @@ jobs:
               // ------------------------------------------------------------------ splash video
 
               private void playSplash() {
-                  splashStart = SystemClock.uptimeMillis();
                   try {
                       splash = new VideoView(this);
                       splash.setZOrderOnTop(true);
@@ -760,6 +753,11 @@ jobs:
                       root.addView(splash, lp);
                       splash.setVideoURI(Uri.parse("android.resource://" + getPackageName() + "/" + R.raw.splash));
                       splash.setOnPreparedListener(mp -> mp.setLooping(false));
+                      // first frame is on screen -> now it is safe to do the heavy work (WebView creation)
+                      splash.setOnInfoListener((mp, what, extra) -> {
+                          if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) ui.post(this::startWeb);
+                          return false;
+                      });
                       // plays to the very end (about 3.8 s); the LAST FRAME STAYS on screen until the page is ready
                       splash.setOnCompletionListener(mp -> {
                           videoDone = true;
@@ -777,138 +775,19 @@ jobs:
                   }
               }
 
-              /** The splash goes away when YouTube is really on screen (but not before SPLASH_MIN_MS). */
+              /** The splash goes away when the video is over AND YouTube is really on screen. */
               private void tryEndSplash() {
-                  if (!pageReady) return;
-                  long wait = SPLASH_MIN_MS - (SystemClock.uptimeMillis() - splashStart);
-                  if (videoDone || wait <= 0) endSplash();
-                  else ui.postDelayed(this::endSplash, wait);
+                  if (videoDone && pageReady) endSplash();
               }
 
               private void markPageReady() {
                   pageReady = true;
                   tryEndSplash();
-                  // remember the first screen of this start for the next start (after it has finished painting)
-                  if (SNAPSHOT_INSTEAD_OF_SPLASH && !snapScheduled) {
-                      snapScheduled = true;
-                      ui.postDelayed(this::captureSnapshot, 1500);
-                  }
-              }
-
-              private boolean coverUp() {
-                  return !splashDone && (splash != null || snapView != null);
-              }
-
-              // ------------------------------------------------------------------ last-screen snapshot (private app storage)
-
-              /** Cold start: shows the saved picture of the last start at once. false = nothing saved / not a plain launch. */
-              private boolean showSnapshot(Intent in) {
-                  try {
-                      if (in != null && (in.getData() != null
-                              || (in.getAction() != null && !Intent.ACTION_MAIN.equals(in.getAction())))) return false;
-                      java.io.File f = new java.io.File(getFilesDir(), SNAP_FILE);
-                      if (!f.isFile() || f.length() < 1000) return false;
-                      Bitmap b = android.graphics.BitmapFactory.decodeFile(f.getAbsolutePath());
-                      if (b == null) return false;
-                      ImageView iv = new ImageView(this);
-                      iv.setScaleType(ImageView.ScaleType.FIT_XY);
-                      iv.setImageBitmap(b);
-                      root.addView(iv, new FrameLayout.LayoutParams(
-                              ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                      snapView = iv;
-                      try {   // small spinner: shows that the live page is still loading
-                          ProgressBar pb = new ProgressBar(this);
-                          pb.setIndeterminate(true);
-                          pb.getIndeterminateDrawable().setColorFilter(Color.WHITE, android.graphics.PorterDuff.Mode.SRC_IN);
-                          float d = getResources().getDisplayMetrics().density;
-                          FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                                  (int) (36 * d), (int) (36 * d), Gravity.BOTTOM | Gravity.END);
-                          lp.setMargins(0, 0, (int) (28 * d), (int) (28 * d));
-                          root.addView(pb, lp);
-                          snapSpinner = pb;
-                      } catch (Throwable ignored) { }
-                      videoDone = true;                      // nothing to wait for: leave as soon as the page is ready
-                      splashStart = SystemClock.uptimeMillis();
-                      ui.postDelayed(this::endSplash, SPLASH_HOLD_MAX_MS);
-                      return true;
-                  } catch (Throwable t) {
-                      if (snapView != null) { try { root.removeView(snapView); } catch (Throwable ignored) { } }
-                      snapView = null;
-                      return false;
-                  }
-              }
-
-              /** Saves what is on screen (only a normal UI screen, never a player). Runs a moment after the page is ready. */
-              private void captureSnapshot() {
-                  if (Build.VERSION.SDK_INT < 26 || captureBusy || destroyed || web == null || coverUp() || offlineShown) return;
-                  captureBusy = true;
-                  web.evaluateJavascript(CAPTURE_OK_JS, v -> {
-                      if (destroyed || !"1".equals(v)) { captureBusy = false; return; }
-                      copyWindow();
-                  });
-              }
-
-              private void copyWindow() {
-                  try {
-                      int w = root.getWidth(), h = root.getHeight();
-                      if (w <= 0 || h <= 0) { captureBusy = false; return; }
-                      float sc = Math.min(1f, 1920f / w);
-                      final Bitmap bmp = Bitmap.createBitmap(
-                              Math.max(1, (int) (w * sc)), Math.max(1, (int) (h * sc)), Bitmap.Config.ARGB_8888);
-                      android.view.PixelCopy.request(getWindow(), bmp, result -> {
-                          if (result != android.view.PixelCopy.SUCCESS) { captureBusy = false; return; }
-                          new Thread(() -> saveSnapshot(bmp), "tt-snap").start();
-                      }, ui);
-                  } catch (Throwable t) {
-                      captureBusy = false;
-                  }
-              }
-
-              private void saveSnapshot(Bitmap bmp) {
-                  try {
-                      if (looksBlank(bmp)) return;
-                      java.io.File tmp = new java.io.File(getFilesDir(), SNAP_FILE + ".tmp");
-                      try (java.io.FileOutputStream fo = new java.io.FileOutputStream(tmp)) {
-                          bmp.compress(Bitmap.CompressFormat.JPEG, 82, fo);
-                      }
-                      java.io.File dst = new java.io.File(getFilesDir(), SNAP_FILE);
-                      if (tmp.length() > 1000 && tmp.renameTo(dst)) return;
-                      tmp.delete();
-                  } catch (Throwable ignored) {
-                  } finally {
-                      captureBusy = false;
-                  }
-              }
-
-              /** A capture that failed (blank / one flat colour) must never replace a good saved picture. */
-              private static boolean looksBlank(Bitmap b) {
-                  int w = b.getWidth(), h = b.getHeight();
-                  int min = 255, max = 0;
-                  for (int i = 1; i <= 20; i++) {
-                      for (int j = 1; j <= 20; j++) {
-                          int c = b.getPixel(w * i / 21, h * j / 21);
-                          int l = (Color.red(c) + Color.green(c) + Color.blue(c)) / 3;
-                          if (l < min) min = l;
-                          if (l > max) max = l;
-                      }
-                  }
-                  return max - min < 12;
               }
 
               private void endSplash() {
                   if (splashDone) return;
                   splashDone = true;
-                  if (snapView != null || snapSpinner != null) {
-                      final View sv = snapView, sp = snapSpinner;
-                      snapView = null;
-                      snapSpinner = null;
-                      if (sp != null) { try { root.removeView(sp); } catch (Throwable ignored) { } }
-                      if (sv != null) {
-                          sv.animate().alpha(0f).setDuration(180).withEndAction(() -> {
-                              try { root.removeView(sv); } catch (Throwable ignored) { }
-                          }).start();
-                      }
-                  }
                   if (splash != null) {
                       try { splash.stopPlayback(); } catch (Throwable ignored) { }
                       try { root.removeView(splash); } catch (Throwable ignored) { }
@@ -1308,7 +1187,7 @@ jobs:
               protected void onNewIntent(Intent intent) {
                   super.onNewIntent(intent);
                   setIntent(intent);
-                  if (coverUp()) endSplash();
+                  if (splash != null && !splashDone) endSplash();
                   if (!bootReady) {
                       // boot script not built yet: keep the newest request, onBootReady() will handle it
                       launchIntent = intent;
@@ -1498,6 +1377,7 @@ jobs:
               }
 
               private void sendKey(int code, String key) {
+                  if (web == null) return;
                   web.evaluateJavascript(keyJs(code, key), null);
               }
 
@@ -1508,7 +1388,7 @@ jobs:
 
                   // splash is up: swallow every key so the video always plays to the end.
                   // Once the video is over and we are only waiting for YouTube, BACK may still close the app.
-                  if (coverUp()) {
+                  if (splash != null && !splashDone) {
                       if (videoDone && k == KeyEvent.KEYCODE_BACK && down && e.getRepeatCount() == 0) exitApp();
                       return true;
                   }
@@ -1546,6 +1426,7 @@ jobs:
                * the first time we show a hint and a second BACK within 2.5s closes the app.
                */
               private void handleBack() {
+                  if (web == null) return;
                   if (offlineShown) {
                       exitApp();
                       return;
@@ -1569,7 +1450,7 @@ jobs:
               @Override
               public void onBackPressed() {
                   // Touch / gesture back: ignored while the splash video plays, may exit while only waiting for YouTube
-                  if (coverUp()) {
+                  if (splash != null && !splashDone) {
                       if (videoDone) exitApp();
                       return;
                   }
