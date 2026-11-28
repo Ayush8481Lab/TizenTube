@@ -4,25 +4,12 @@ name: Build TizenTube Android APK
 # Run: Actions tab -> "Build TizenTube Android APK" -> Run workflow
 # Result: artifact "TizenTube-Android-APK" (zip containing the .apk)
 #
-# The app installs as com.google.android.youtube.tv (the package id of YouTube for Android TV / Google TV), so the
-# remote's YouTube button and Google Assistant open THIS app. Android refuses two apps with one package id and
-# different signatures: remove the original first, e.g.
-#   adb shell pm uninstall -k --user 0 com.google.android.youtube.tv   (then install this APK)
-# If the original is a protected system app on your device, the install is rejected (INSTALL_FAILED_UPDATE_INCOMPATIBLE).
+# The app installs as com.google.android.youtube.tv, so the remote's YouTube button and Google Assistant open THIS app.
+# Android refuses two apps with one package id and different signatures: remove the original first:
+#   adb shell pm uninstall -k --user 0 com.google.android.youtube.tv
 #
-# FAST-BOOT BUILD - what is different from the previous version:
-#   * The native splash video plays to the end, then FREEZES on its last frame until YouTube is really on screen
-#     (fix.js tells the app). No more 2-6 s of black after the splash. Safety net: 15 s.
-#   * The boot script (userscript + shims + decoder probe) is built on a worker thread while the WebView is being
-#     created, so the page request starts earlier and the main thread is never blocked.
-#   * Decoder capabilities are cached (SharedPreferences, keyed by device fingerprint): the MediaCodec probe runs
-#     only once per install / OS update.
-#   * DNS prewarm for youtube / gstatic / ytimg / ggpht while the splash plays.
-#   * WebView: Safe Browsing + metrics off (manifest meta-data), console logging reduced.
-#   * privacy.js: isTypeSupported / canPlayType answers are memoised (YouTube calls them hundreds of times at start).
-#   * userScript.js is minified with terser (syntax-checked, falls back to the original). Set MINIFY_USERSCRIPT to "0" to skip.
-#   * JS caching: WebView's HTTP cache + V8 code cache stay fully active (LOAD_DEFAULT). Intentionally NOT replaced by a
-#     custom interceptor cache, because that would disable the V8 code cache and make startup slower.
+# Switches in MainActivity.java:  KEEP_WARM (BACK minimises -> instant reopen), HOLD_SPLASH_UNTIL_READY.
+# MINIFY_USERSCRIPT below: "0" skips minifying userScript.js.
 
 on:
   workflow_dispatch:
@@ -63,12 +50,10 @@ jobs:
           RC=$(find . -type f -path '*/mods/rollup.config.js' -not -path '*/node_modules/*' | head -n1)
           if [ -z "$RC" ]; then
             echo "::error::Could not find mods/rollup.config.js - TizenTube source is not in this repo."
-            echo "Repo contents:"; ls -la; find . -maxdepth 3 -not -path './.git/*' | head -80
             exit 1
           fi
           ROOT=$(cd "$(dirname "$RC")/.." && pwd)
           echo "TT_ROOT=$ROOT" >> "$GITHUB_ENV"
-          echo "TizenTube root: $ROOT"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -91,8 +76,7 @@ jobs:
                       sys.exit(1)
                   s = s.replace(a, b)
               open(p, 'w', encoding='utf-8').write(s)
-              print('patched', rel)
-
+    
           # 1) Remove the "TizenTube settings" entry from YouTube's own settings page
           patch('ui/customYTSettings.js', [
               ('settingsObject.items.unshift(tizenTubeCategory);',
@@ -198,7 +182,6 @@ jobs:
           '''
           with open(os.path.join(root, 'resolveCommand.js'), 'a', encoding='utf-8') as f:
               f.write(extra)
-          print('appended player toggle helpers')
           PY
 
       - name: Build TizenTube userscript (mods -> dist/userScript.js)
@@ -207,29 +190,18 @@ jobs:
           npm ci --no-audit --no-fund || npm install --no-audit --no-fund
           npm run build
           test -s "$TT_ROOT/dist/userScript.js"
-          ls -lh "$TT_ROOT/dist/userScript.js"
 
       - name: Minify userscript (smaller = faster parse on every launch)
         run: |
           F="$TT_ROOT/dist/userScript.js"
-          if [ "$MINIFY_USERSCRIPT" != "1" ]; then
-            echo "minify disabled"; exit 0
-          fi
-          BEFORE=$(stat -c%s "$F")
+          [ "$MINIFY_USERSCRIPT" = "1" ] || exit 0
           if npx --yes terser@5 "$F" --compress --mangle --output "$RUNNER_TEMP/userScript.min.js" \
              && node --check "$RUNNER_TEMP/userScript.min.js" \
-             && [ -s "$RUNNER_TEMP/userScript.min.js" ]; then
-            AFTER=$(stat -c%s "$RUNNER_TEMP/userScript.min.js")
-            if [ "$AFTER" -lt "$BEFORE" ]; then
-              cp "$RUNNER_TEMP/userScript.min.js" "$F"
-              echo "userScript.js minified: $BEFORE -> $AFTER bytes"
-            else
-              echo "minified file is not smaller ($BEFORE -> $AFTER), keeping original"
-            fi
+             && [ "$(stat -c%s "$RUNNER_TEMP/userScript.min.js")" -lt "$(stat -c%s "$F")" ]; then
+            cp "$RUNNER_TEMP/userScript.min.js" "$F"
           else
-            echo "::warning::minify failed or produced invalid JS - keeping the original userScript.js"
+            echo "::warning::minify skipped (failed or not smaller) - using the original userScript.js"
           fi
-          ls -lh "$F"
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -252,7 +224,6 @@ jobs:
           VER=$(grep -oP '<widget[^>]*\sversion="\K[^"]+' "$TT_ROOT/standalone/config.xml" 2>/dev/null | head -n1 || true)
           if [ -z "$VER" ]; then VER="1.0.0"; fi
           echo "APP_VER=$VER" >> "$GITHUB_ENV"
-          echo "App version: $VER"
 
       - name: Generate Android project
         run: |
@@ -476,7 +447,6 @@ jobs:
 
           import android.app.Activity;
           import android.content.Intent;
-          import android.content.SharedPreferences;
           import android.graphics.Bitmap;
           import android.graphics.Color;
           import android.media.MediaCodecInfo;
@@ -486,7 +456,6 @@ jobs:
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
-          import android.util.Log;
           import android.view.Gravity;
           import android.view.KeyEvent;
           import android.view.View;
@@ -530,16 +499,22 @@ jobs:
 
           public class MainActivity extends Activity {
 
-              private static final String TAG = "TizenTube";
-              private static final String START_URL = "https://www.youtube.com/tv";
-              private static final String PREFS = "tt_boot";
+                  private static final String START_URL = "https://www.youtube.com/tv";
+              // true  = BACK at the home screen MINIMISES the app: the WebView stays alive and the next open is instant.
+          //         Long-press BACK still closes it completely.
+          // false = BACK closes the app completely (every open is a cold start).
+          private static final boolean KEEP_WARM = true;
+
+          // true  = after the splash video ends its last frame stays until YouTube is on screen (no black gap).
+          // false = the splash ends together with the video (old behaviour).
+          private static final boolean HOLD_SPLASH_UNTIL_READY = true;
 
               // Splash: the video always plays to the end, then its last frame is held until the page is really on screen.
               // This is the absolute maximum (from app start) after which the splash is removed no matter what.
               private static final long SPLASH_HOLD_MAX_MS = 15000;
 
               // Any request whose URL contains this is answered with assets/wordmark.png instead (see shouldInterceptRequest)
-              private static final String WORDMARK_MATCH = "/wordmark/fullcolor_white_57_2x_v2.png";
+              private static final String WORDMARK_MATCH = "/wordmark/fullcolor_white_42_v3_2x.png";
 
               // ---- User-Agent presets (chosen at build time: UA_KEY) ----
               private static final String UA_TV =
@@ -682,7 +657,6 @@ jobs:
                       try {
                           js = buildBootJs();
                       } catch (Throwable t) {
-                          Log.e(TAG, "boot script build failed", t);
                       }
                       final String fin = js;
                       ui.post(() -> onBootReady(fin));
@@ -719,7 +693,6 @@ jobs:
                           docStartInjected = true;
                       }
                   } catch (Throwable t) {
-                      Log.w(TAG, "document-start injection unavailable, falling back", t);
                   }
               }
 
@@ -737,10 +710,9 @@ jobs:
                       // plays to the very end (about 3.8 s); the LAST FRAME STAYS on screen until the page is ready
                       splash.setOnCompletionListener(mp -> {
                           videoDone = true;
-                          tryEndSplash();
+                          if (HOLD_SPLASH_UNTIL_READY) tryEndSplash(); else endSplash();
                       });
                       splash.setOnErrorListener((mp, what, extra) -> {
-                          Log.w(TAG, "splash error " + what + "/" + extra);
                           endSplash();
                           return true;
                       });
@@ -748,7 +720,6 @@ jobs:
                       // safety net only; never leaves the app stuck on the splash
                       ui.postDelayed(this::endSplash, SPLASH_HOLD_MAX_MS);
                   } catch (Throwable t) {
-                      Log.w(TAG, "splash failed", t);
                       endSplash();
                   }
               }
@@ -820,13 +791,9 @@ jobs:
                   web.addJavascriptInterface(new Bridge(), "TTAndroid");
 
                   web.setWebChromeClient(new WebChromeClient() {
-                      // only errors are forwarded: every console line is an IPC round trip, YouTube logs a lot
                       @Override
                       public boolean onConsoleMessage(ConsoleMessage m) {
-                          if (m.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-                              Log.d("TTWeb", m.message() + " [" + m.sourceId() + ":" + m.lineNumber() + "]");
-                          }
-                          return true;
+                          return true;   // swallow page console output
                       }
 
                       // camera / microphone / location / DRM-id style requests are always refused
@@ -878,7 +845,6 @@ jobs:
                                   return resp;
                               }
                           } catch (Throwable t) {
-                              Log.w(TAG, "wordmark intercept failed", t);
                           }
                           return super.shouldInterceptRequest(v, r);
                       }
@@ -982,7 +948,6 @@ jobs:
                       resp.setStatusCodeAndReasonPhrase(200, "OK");
                       return resp;
                   } catch (Throwable t) {
-                      Log.w(TAG, "document injection failed, loading normally", t);
                       return null;
                   } finally {
                       if (c != null) c.disconnect();
@@ -998,7 +963,6 @@ jobs:
                                   .invoke(null, s, new HashSet<String>());
                       }
                   } catch (Throwable t) {
-                      Log.w(TAG, "requested-with header removal unavailable", t);
                   }
               }
 
@@ -1031,7 +995,7 @@ jobs:
                * Reads what the hardware video decoders of THIS device can really play (MediaCodecList), per codec family:
                * [max width, max height, max fps]. The screen size is deliberately NOT used: a 720p screen whose decoder
                * handles 1080p gets 1080p, a 1080p screen whose decoder handles 4K VP9 gets 4K.
-               * The probe is slow on weak boxes, so it runs on the worker thread and its result is cached per device fingerprint.
+               * Runs on the worker thread (in parallel with WebView creation). The result is NOT cached: a one-off glitch can never stick.
                */
               private static final int[][] RES_TIERS = {
                       {7680, 4320}, {3840, 2160}, {2560, 1440}, {1920, 1080}, {1280, 720}, {854, 480}, {640, 360}, {426, 240}};
@@ -1069,23 +1033,12 @@ jobs:
                           } catch (Throwable ignored) { }
                       }
                   } catch (Throwable t) {
-                      Log.w(TAG, "decoder probe failed for " + mime, t);
                   }
                   return new int[]{bw, bh, bf};
               }
 
-              /** JSON like {"avc":[1920,1080,60],"vp9":[3840,2160,60],"av1":[0,0,0],"hevc":[...]} (cached per device fingerprint) */
+              /** JSON like {"avc":[1920,1080,60],"vp9":[3840,2160,60],"av1":[0,0,0],"hevc":[...]} (computed on the worker thread, never cached) */
               private String decoderCaps() {
-                  final String fp = Build.FINGERPRINT + "|" + Build.VERSION.SDK_INT + "|caps2";
-                  try {
-                      SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-                      String cached = sp.getString("caps", null);
-                      if (cached != null && fp.equals(sp.getString("fp", null))) {
-                          Log.i(TAG, "decoder caps (cached) " + cached);
-                          return cached;
-                      }
-                  } catch (Throwable ignored) { }
-
                   String[][] fam = {
                           {"avc", "video/avc"}, {"hevc", "video/hevc"},
                           {"vp9", "video/x-vnd.on2.vp9"}, {"av1", "video/av01"}};
@@ -1098,12 +1051,7 @@ jobs:
                       sb.append('"').append(fam[i][0]).append("\":[").append(b[0]).append(',').append(b[1]).append(',').append(b[2]).append(']');
                   }
                   sb.append('}');
-                  String out = sb.toString();
-                  Log.i(TAG, "decoder caps " + out);
-                  try {
-                      getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("caps", out).putString("fp", fp).apply();
-                  } catch (Throwable ignored) { }
-                  return out;
+                  return sb.toString();
               }
 
 
@@ -1125,10 +1073,10 @@ jobs:
                           + PREFS_JS
                           + "try{\n"
                           + bundle
-                          + "\n}catch(e){try{TTAndroid.log('TizenTube init failed: '+e)}catch(_){}}"
+                          + "\n}catch(e){}"
                           + "try{\n"
                           + fix
-                          + "\n}catch(e){try{TTAndroid.log('fix.js failed: '+e)}catch(_){}}}"
+                          + "\n}catch(e){}}"
                           // inject the CSS immediately (at document start) so the web splash (#loader) never shows
                           + "addCss();"
                           + "if(document.body){run();return;}"
@@ -1163,7 +1111,6 @@ jobs:
                       while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
                       return new String(bo.toByteArray(), StandardCharsets.UTF_8);
                   } catch (Exception e) {
-                      Log.e(TAG, "asset missing: " + name, e);
                       return "";
                   }
               }
@@ -1214,11 +1161,9 @@ jobs:
                           }
                       }
                   } catch (Throwable t) {
-                      Log.w(TAG, "intent not understood", t);
                   }
 
                   if (url != null) {
-                      Log.i(TAG, "open " + url);
                       loadTv(url);
                   } else if (query != null) {
                       resolveAndPlay(query, cold);
@@ -1307,7 +1252,6 @@ jobs:
 
               /** A spoken / typed query -> best matching video -> played in YouTube TV. */
               private void resolveAndPlay(final String query, final boolean cold) {
-                  Log.i(TAG, "search request (" + query.length() + " chars)");
                   new Thread(() -> {
                       String id = null;
                       String direct = null;
@@ -1317,7 +1261,6 @@ jobs:
                           else if (VIDEO_ID.matcher(query).matches() && !query.contains(" ")) direct = TV_BASE + "?v=" + query;
                           if (direct == null) id = firstVideoId(query);
                       } catch (Throwable t) {
-                          Log.w(TAG, "search lookup failed", t);
                       }
                       final String target = direct != null ? direct : (id != null ? TV_BASE + "?v=" + id : null);
                       ui.post(() -> {
@@ -1388,7 +1331,7 @@ jobs:
                   // splash is up: swallow every key so the video always plays to the end.
                   // Once the video is over and we are only waiting for YouTube, BACK may still close the app.
                   if (splash != null && !splashDone) {
-                      if (videoDone && k == KeyEvent.KEYCODE_BACK && down && e.getRepeatCount() == 0) finish();
+                      if (videoDone && k == KeyEvent.KEYCODE_BACK && down && e.getRepeatCount() == 0) exitApp();
                       return true;
                   }
 
@@ -1426,7 +1369,7 @@ jobs:
                */
               private void handleBack() {
                   if (offlineShown) {
-                      finish();
+                      exitApp();
                       return;
                   }
                   web.evaluateJavascript(SNAP_JS, before -> {
@@ -1435,7 +1378,7 @@ jobs:
                           if (before != null && before.equals(after)) {
                               long now = System.currentTimeMillis();
                               if (now - lastExitHint < 2500) {
-                                  finish();
+                                  exitApp();
                               } else {
                                   lastExitHint = now;
                                   Toast.makeText(MainActivity.this, "Press back again to exit", Toast.LENGTH_SHORT).show();
@@ -1449,10 +1392,22 @@ jobs:
               public void onBackPressed() {
                   // Touch / gesture back: ignored while the splash video plays, may exit while only waiting for YouTube
                   if (splash != null && !splashDone) {
-                      if (videoDone) finish();
+                      if (videoDone) exitApp();
                       return;
                   }
                   handleBack();
+              }
+
+              /** BACK at the home screen: minimise (WebView stays alive, next open is instant) or close, see KEEP_WARM. */
+              private void exitApp() {
+                  if (!KEEP_WARM) {
+                      finish();
+                      return;
+                  }
+                  try {
+                      web.evaluateJavascript("try{var v=document.getElementsByTagName('video');for(var i=0;i<v.length;i++)v[i].pause();}catch(e){}", null);
+                  } catch (Throwable ignored) { }
+                  ui.postDelayed(() -> moveTaskToBack(true), 100);
               }
 
               // ------------------------------------------------------------------ JS bridge
@@ -1472,10 +1427,6 @@ jobs:
                       ui.post(MainActivity.this::markPageReady);
                   }
 
-                  @JavascriptInterface
-                  public void log(String msg) {
-                      Log.i(TAG, msg);
-                  }
               }
           }
           EOF_JAVA
@@ -1543,30 +1494,27 @@ jobs:
             setInterval(scan, 400);
 
             /* ---- 3) "UI is on screen" signal for the native splash ----
-               ready = a focused element exists (home / who's watching / any menu)
-                    OR a video already has a frame and plays (opened from a video link)
-                    OR the DOM is big enough to be a rendered app (fallback).
-               The app has its own 15 s safety net, so a missed signal can never leave the splash stuck. */
+               Deliberately cheap: one querySelector every 250 ms, no DOM counting (that slowed the page on weak boxes).
+               ready = a focused element exists (home / who's watching / menu) OR a tile is rendered OR a video is playing.
+               If none of that is seen within 5 s the app is told anyway, so the splash can never wait for a signal that
+               does not exist. The app also has its own 15 s safety net. */
             (function () {
-              var sent = false;
-              function isReady() {
-                try {
-                  if (document.querySelector('.zylon-focus')) return true;
-                  var vs = document.getElementsByTagName('video');
-                  for (var i = 0; i < vs.length; i++) {
-                    if (vs[i].readyState >= 2 && !vs[i].paused) return true;
-                  }
-                  return document.getElementsByTagName('*').length > 500;
-                } catch (e) { return false; }
-              }
-              var iv = setInterval(function () {
-                if (sent) { clearInterval(iv); return; }
-                if (!isReady()) return;
+              var sent = false, t0 = Date.now(), iv = null;
+              function notify() {
+                if (sent) return;
                 sent = true;
                 clearInterval(iv);
-                // give the first frame a moment to be painted before the splash is removed
-                setTimeout(function () { try { TTAndroid.ready(); } catch (e) {} }, 200);
-              }, 100);
+                // let the first frame get painted before the splash is removed
+                setTimeout(function () { try { TTAndroid.ready(); } catch (e) {} }, 150);
+              }
+              iv = setInterval(function () {
+                try {
+                  if (document.querySelector('.zylon-focus, ytlr-tile-renderer')) return notify();
+                  var v = document.querySelector('video');
+                  if (v && v.readyState >= 2 && !v.paused) return notify();
+                } catch (e) {}
+                if (Date.now() - t0 > 5000) notify();
+              }, 250);
             })();
           })();
           EOF_FIX
@@ -1692,13 +1640,11 @@ jobs:
               return true;
             }
 
-            // C1) MediaSource.isTypeSupported - what YouTube TV uses to decide which formats exist.
-            //     YouTube asks hundreds of times at start-up: the answers are memoised (they never change per device).
+            // C1) MediaSource.isTypeSupported - what YouTube TV uses to decide which formats exist
             try {
               if (window.MediaSource && MediaSource.isTypeSupported) {
                 var ots = MediaSource.isTypeSupported.bind(MediaSource);
-                var tsCache = Object.create(null);
-                var tsInner = function (t) {
+                MediaSource.isTypeSupported = function (t) {
                   try {
                     var f = famOf(t);
                     if (!f) return ots(t);
@@ -1707,34 +1653,20 @@ jobs:
                     return !!(ots(t) || ots(strip(t)));   // Chrome does not know width=/height=: check the codec alone
                   } catch (e) { return false; }
                 };
-                MediaSource.isTypeSupported = function (t) {
-                  var key = String(t);
-                  var hit = tsCache[key];
-                  if (hit !== undefined) return hit;
-                  return (tsCache[key] = tsInner(t));
-                };
               }
             } catch (e) {}
 
-            // C2) <video>.canPlayType (memoised per element type + string)
+            // C2) <video>.canPlayType
             try {
               var ocp = HTMLMediaElement.prototype.canPlayType;
-              var cpCache = Object.create(null);
               HTMLMediaElement.prototype.canPlayType = function (t) {
-                var key = (this && this.tagName ? this.tagName : '') + '|' + String(t);
-                var hit = cpCache[key];
-                if (hit !== undefined) return hit;
-                var r;
                 try {
                   var f = famOf(t);
-                  if (!f) r = ocp.call(this, t);
-                  else {
-                    var d = dims(t);
-                    if (!allow(f, d[0], d[1], fpsOf(t))) r = '';
-                    else r = ocp.call(this, t) || ocp.call(this, strip(t));
-                  }
-                } catch (e) { r = ''; }
-                return (cpCache[key] = r);
+                  if (!f) return ocp.call(this, t);
+                  var d = dims(t);
+                  if (!allow(f, d[0], d[1], fpsOf(t))) return '';
+                  return ocp.call(this, t) || ocp.call(this, strip(t));
+                } catch (e) { return ''; }
               };
             } catch (e) {}
 
@@ -1766,11 +1698,6 @@ jobs:
                 };
               }
             } catch (e) {}
-
-            // debug: adb logcat -s TizenTube
-            setTimeout(function () {
-              try { TTAndroid.log('privacy: caps=' + JSON.stringify(CAPS) + ' valid=' + valid); } catch (e) {}
-            }, 4000);
           })();
           EOF_PRIV
 
@@ -1833,13 +1760,10 @@ jobs:
           curl -fL --retry 5 --retry-delay 3 -o "$V" \
             "https://raw.githubusercontent.com/Ayush8481Lab/Mm/refs/heads/main/vidssave.com%2028%20November%202026%20720P.mp4"
           SZ=$(stat -c%s "$V")
-          echo "splash.mp4 size: $SZ bytes"
           if [ "$SZ" -lt 50000 ]; then
             echo "::error::Splash video download looks wrong (too small). Is the repo public and the URL correct?"
-            head -c 300 "$V" || true
             exit 1
           fi
-          (command -v ffprobe >/dev/null 2>&1 && ffprobe -v error -show_entries format=duration:stream=codec_name,width,height -of default=nw=1 "$V") || true
 
       - name: Download replacement wordmark (served by the app instead of fullcolor_white_42_v3_2x.png)
         run: |
@@ -1849,9 +1773,7 @@ jobs:
           curl -fsSL --retry 5 --retry-delay 3 -o "$W" \
             "https://www.gstatic.com/youtube/img/branding/livingroom/premium/wordmark_truncated/fullcolor_white_57_2x_v2.png"
           SZ=$(stat -c%s "$W")
-          echo "wordmark.png size: $SZ bytes"
           test "$SZ" -gt 500 || { echo "::error::wordmark download failed"; exit 1; }
-          identify "$W" || true
 
       - name: Add userscript and icons
         run: |
@@ -1904,8 +1826,6 @@ jobs:
           mkbanner drawable-xxhdpi  480 270
           mkbanner drawable-xxxhdpi 640 360
 
-          ls -lh $P/assets $P/res/mipmap-xxxhdpi $P/res/drawable-* $P/res/raw
-
       - name: Prepare signing key
         run: |
           echo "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" | base64 -d > "$RUNNER_TEMP/tizentube.p12"
@@ -1926,7 +1846,6 @@ jobs:
           APK=android-app/app/build/outputs/apk/release/app-release.apk
           test -f "$APK"
           cp "$APK" "out/TizenTube-Android-v${APP_VER}-b${{ github.run_number }}.apk"
-          ls -lh out
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
