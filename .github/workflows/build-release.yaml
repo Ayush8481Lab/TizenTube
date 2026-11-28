@@ -9,6 +9,20 @@ name: Build TizenTube Android APK
 # different signatures: remove the original first, e.g.
 #   adb shell pm uninstall -k --user 0 com.google.android.youtube.tv   (then install this APK)
 # If the original is a protected system app on your device, the install is rejected (INSTALL_FAILED_UPDATE_INCOMPATIBLE).
+#
+# FAST-BOOT BUILD - what is different from the previous version:
+#   * The native splash video plays to the end, then FREEZES on its last frame until YouTube is really on screen
+#     (fix.js tells the app). No more 2-6 s of black after the splash. Safety net: 15 s.
+#   * The boot script (userscript + shims + decoder probe) is built on a worker thread while the WebView is being
+#     created, so the page request starts earlier and the main thread is never blocked.
+#   * Decoder capabilities are cached (SharedPreferences, keyed by device fingerprint): the MediaCodec probe runs
+#     only once per install / OS update.
+#   * DNS prewarm for youtube / gstatic / ytimg / ggpht while the splash plays.
+#   * WebView: Safe Browsing + metrics off (manifest meta-data), console logging reduced.
+#   * privacy.js: isTypeSupported / canPlayType answers are memoised (YouTube calls them hundreds of times at start).
+#   * userScript.js is minified with terser (syntax-checked, falls back to the original). Set MINIFY_USERSCRIPT to "0" to skip.
+#   * JS caching: WebView's HTTP cache + V8 code cache stay fully active (LOAD_DEFAULT). Intentionally NOT replaced by a
+#     custom interceptor cache, because that would disable the V8 code cache and make startup slower.
 
 on:
   workflow_dispatch:
@@ -38,6 +52,7 @@ jobs:
     timeout-minutes: 40
     env:
       UA_KEY: ${{ inputs.user_agent || 'tv' }}
+      MINIFY_USERSCRIPT: "1"
 
     steps:
       - name: Checkout
@@ -194,6 +209,28 @@ jobs:
           test -s "$TT_ROOT/dist/userScript.js"
           ls -lh "$TT_ROOT/dist/userScript.js"
 
+      - name: Minify userscript (smaller = faster parse on every launch)
+        run: |
+          F="$TT_ROOT/dist/userScript.js"
+          if [ "$MINIFY_USERSCRIPT" != "1" ]; then
+            echo "minify disabled"; exit 0
+          fi
+          BEFORE=$(stat -c%s "$F")
+          if npx --yes terser@5 "$F" --compress --mangle --output "$RUNNER_TEMP/userScript.min.js" \
+             && node --check "$RUNNER_TEMP/userScript.min.js" \
+             && [ -s "$RUNNER_TEMP/userScript.min.js" ]; then
+            AFTER=$(stat -c%s "$RUNNER_TEMP/userScript.min.js")
+            if [ "$AFTER" -lt "$BEFORE" ]; then
+              cp "$RUNNER_TEMP/userScript.min.js" "$F"
+              echo "userScript.js minified: $BEFORE -> $AFTER bytes"
+            else
+              echo "minified file is not smaller ($BEFORE -> $AFTER), keeping original"
+            fi
+          else
+            echo "::warning::minify failed or produced invalid JS - keeping the original userScript.js"
+          fi
+          ls -lh "$F"
+
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
@@ -337,6 +374,10 @@ jobs:
                   android:hardwareAccelerated="true"
                   android:theme="@style/AppTheme">
 
+                  <!-- WebView: no Safe Browsing look-ups (faster navigations, more private) and no usage metrics -->
+                  <meta-data android:name="android.webkit.WebView.EnableSafeBrowsing" android:value="false" />
+                  <meta-data android:name="android.webkit.WebView.MetricsOptOut" android:value="true" />
+
                   <!-- The activity itself is not a launcher entry: the alias below is (see its comment).
                        Everything that carries something to play arrives here: video links and voice search. -->
                   <activity
@@ -435,6 +476,7 @@ jobs:
 
           import android.app.Activity;
           import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.graphics.Bitmap;
           import android.graphics.Color;
           import android.media.MediaCodecInfo;
@@ -490,6 +532,11 @@ jobs:
 
               private static final String TAG = "TizenTube";
               private static final String START_URL = "https://www.youtube.com/tv";
+              private static final String PREFS = "tt_boot";
+
+              // Splash: the video always plays to the end, then its last frame is held until the page is really on screen.
+              // This is the absolute maximum (from app start) after which the splash is removed no matter what.
+              private static final long SPLASH_HOLD_MAX_MS = 15000;
 
               // Any request whose URL contains this is answered with assets/wordmark.png instead (see shouldInterceptRequest)
               private static final String WORDMARK_MATCH = "/wordmark/fullcolor_white_42_v3_2x.png";
@@ -533,8 +580,15 @@ jobs:
               // native splash video (res/raw/splash.mp4, ~3.8 s) shown on top of the WebView
               private VideoView splash;
               private boolean splashDone = false;
+              private boolean videoDone = false;     // the video itself has finished (its last frame stays on screen)
+              private boolean pageReady = false;     // YouTube UI is really rendered (reported by fix.js) or the offline page is up
 
-              private String bootJs;
+              // boot script is built on a worker thread while the WebView is being created
+              private volatile String bootJs = "";
+              private boolean bootReady = false;
+              private Intent launchIntent;           // what started us; handled as soon as the boot script is ready
+              private boolean destroyed = false;
+
               private volatile boolean docStartInjected = false;
               private boolean offlineShown = false;
 
@@ -550,42 +604,47 @@ jobs:
 
                   root = new FrameLayout(this);
                   root.setBackgroundColor(Color.BLACK);
-
-                  web = new WebView(this);
-                  web.setBackgroundColor(Color.BLACK);
-                  root.addView(web, new FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                   setContentView(root);
 
-                  bootJs = buildBootJs();
+                  // 1) splash video first, so it is the first thing on screen
+                  playSplash();
 
+                  // 2) worker threads: build the boot script (assets + cached decoder caps) and warm up DNS.
+                  //    They run in parallel with the (heavy) WebView creation below.
+                  startBootWorker();
+
+                  // 3) WebView (index 0 = below the splash surface)
+                  web = new WebView(this);
+                  web.setBackgroundColor(Color.BLACK);
+                  root.addView(web, 0, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                   setupWebView();
 
                   goImmersive();
-                  // plain launch (remote YouTube button, launcher icon) -> home; a video link or a voice search -> that video
-                  routeIntent(getIntent(), true);
-                  setIntent(new Intent(Intent.ACTION_MAIN));   // a later recreate() must not replay the request
 
-                  // added last so it sits on top of everything; the page loads behind it
-                  playSplash();
+                  // plain launch (remote YouTube button, launcher icon) -> home; a video link or a voice search -> that video.
+                  // Handled in onBootReady() as soon as the worker is done.
+                  launchIntent = getIntent();
+                  setIntent(new Intent(Intent.ACTION_MAIN));   // a later recreate() must not replay the request
               }
 
               @Override
               protected void onResume() {
                   super.onResume();
-                  web.onResume();
+                  if (web != null) web.onResume();
                   goImmersive();
               }
 
               @Override
               protected void onPause() {
-                  web.onPause();
+                  if (web != null) web.onPause();
                   CookieManager.getInstance().flush();
                   super.onPause();
               }
 
               @Override
               protected void onDestroy() {
+                  destroyed = true;
                   ui.removeCallbacksAndMessages(null);
                   if (splash != null) {
                       try { splash.stopPlayback(); } catch (Throwable ignored) { }
@@ -615,6 +674,55 @@ jobs:
                                   | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
               }
 
+              // ------------------------------------------------------------------ fast boot
+
+              private void startBootWorker() {
+                  new Thread(() -> {
+                      String js = "";
+                      try {
+                          js = buildBootJs();
+                      } catch (Throwable t) {
+                          Log.e(TAG, "boot script build failed", t);
+                      }
+                      final String fin = js;
+                      ui.post(() -> onBootReady(fin));
+                  }, "tt-boot").start();
+
+                  new Thread(MainActivity::prewarmDns, "tt-dns").start();
+              }
+
+              /** Resolves the hosts YouTube TV needs first, so the system DNS cache is warm when the WebView asks. */
+              private static void prewarmDns() {
+                  String[] hosts = {"www.youtube.com", "www.gstatic.com", "i.ytimg.com", "yt3.ggpht.com"};
+                  for (String h : hosts) {
+                      try { java.net.InetAddress.getAllByName(h); } catch (Throwable ignored) { }
+                  }
+              }
+
+              /** UI thread. Boot script is ready: register it, then start loading YouTube. */
+              private void onBootReady(String js) {
+                  if (destroyed || web == null) return;
+                  bootJs = js == null ? "" : js;
+                  installBootScript();
+                  bootReady = true;
+                  Intent in = launchIntent;
+                  launchIntent = null;
+                  routeIntent(in, true);
+              }
+
+              /** Preferred: run the TizenTube userscript before any YouTube script (needed for ad blocking). */
+              private void installBootScript() {
+                  try {
+                      if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                          WebViewCompat.addDocumentStartJavaScript(web, bootJs,
+                                  new HashSet<>(Arrays.asList("https://www.youtube.com", "https://youtube.com")));
+                          docStartInjected = true;
+                      }
+                  } catch (Throwable t) {
+                      Log.w(TAG, "document-start injection unavailable, falling back", t);
+                  }
+              }
+
               // ------------------------------------------------------------------ splash video
 
               private void playSplash() {
@@ -626,20 +734,33 @@ jobs:
                       root.addView(splash, lp);
                       splash.setVideoURI(Uri.parse("android.resource://" + getPackageName() + "/" + R.raw.splash));
                       splash.setOnPreparedListener(mp -> mp.setLooping(false));
-                      // plays to the very end (about 3.8 s), then the app is revealed
-                      splash.setOnCompletionListener(mp -> endSplash());
+                      // plays to the very end (about 3.8 s); the LAST FRAME STAYS on screen until the page is ready
+                      splash.setOnCompletionListener(mp -> {
+                          videoDone = true;
+                          tryEndSplash();
+                      });
                       splash.setOnErrorListener((mp, what, extra) -> {
                           Log.w(TAG, "splash error " + what + "/" + extra);
                           endSplash();
                           return true;
                       });
                       splash.start();
-                      // safety net only (video is ~3.8 s); never leaves the app stuck on the splash
-                      ui.postDelayed(this::endSplash, 10000);
+                      // safety net only; never leaves the app stuck on the splash
+                      ui.postDelayed(this::endSplash, SPLASH_HOLD_MAX_MS);
                   } catch (Throwable t) {
                       Log.w(TAG, "splash failed", t);
                       endSplash();
                   }
+              }
+
+              /** The splash goes away only when the video is over AND YouTube is really on screen. */
+              private void tryEndSplash() {
+                  if (videoDone && pageReady) endSplash();
+              }
+
+              private void markPageReady() {
+                  pageReady = true;
+                  tryEndSplash();
               }
 
               private void endSplash() {
@@ -674,6 +795,8 @@ jobs:
                   s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
                   s.setSupportZoom(false);
                   s.setBuiltInZoomControls(false);
+                  // LOAD_DEFAULT keeps WebView's HTTP cache AND the V8 code cache working: YouTube's JS bundle is
+                  // served from disk and not re-compiled from scratch on every launch.
                   s.setCacheMode(WebSettings.LOAD_DEFAULT);
                   s.setUserAgentString(pickUserAgent());
 
@@ -697,9 +820,12 @@ jobs:
                   web.addJavascriptInterface(new Bridge(), "TTAndroid");
 
                   web.setWebChromeClient(new WebChromeClient() {
+                      // only errors are forwarded: every console line is an IPC round trip, YouTube logs a lot
                       @Override
                       public boolean onConsoleMessage(ConsoleMessage m) {
-                          Log.d("TTWeb", m.message() + " [" + m.sourceId() + ":" + m.lineNumber() + "]");
+                          if (m.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                              Log.d("TTWeb", m.message() + " [" + m.sourceId() + ":" + m.lineNumber() + "]");
+                          }
                           return true;
                       }
 
@@ -723,16 +849,7 @@ jobs:
                       }
                   });
 
-                  // Preferred: run the TizenTube userscript before any YouTube script (needed for ad blocking).
-                  try {
-                      if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                          WebViewCompat.addDocumentStartJavaScript(web, bootJs,
-                                  new HashSet<>(Arrays.asList("https://www.youtube.com", "https://youtube.com")));
-                          docStartInjected = true;
-                      }
-                  } catch (Throwable t) {
-                      Log.w(TAG, "document-start injection unavailable, falling back", t);
-                  }
+                  // NOTE: the document-start script is registered in onBootReady() (boot script is built on a worker thread)
 
                   web.setWebViewClient(new WebViewClient() {
                       // Network-level replacement: whoever asks for the old 42px (v3_2x) wordmark (CSS, <img>, anything)
@@ -905,6 +1022,8 @@ jobs:
                           + "<script>document.getElementById('r').focus();</script>"
                           + "</body></html>";
                   web.loadDataWithBaseURL("https://offline.local/", html, "text/html", "utf-8", null);
+                  // nothing more to wait for: the splash goes away as soon as its video is over
+                  markPageReady();
               }
 
               /**
@@ -912,6 +1031,7 @@ jobs:
                * Reads what the hardware video decoders of THIS device can really play (MediaCodecList), per codec family:
                * [max width, max height, max fps]. The screen size is deliberately NOT used: a 720p screen whose decoder
                * handles 1080p gets 1080p, a 1080p screen whose decoder handles 4K VP9 gets 4K.
+               * The probe is slow on weak boxes, so it runs on the worker thread and its result is cached per device fingerprint.
                */
               private static final int[][] RES_TIERS = {
                       {7680, 4320}, {3840, 2160}, {2560, 1440}, {1920, 1080}, {1280, 720}, {854, 480}, {640, 360}, {426, 240}};
@@ -954,8 +1074,18 @@ jobs:
                   return new int[]{bw, bh, bf};
               }
 
-              /** JSON like {"avc":[1920,1080,60],"vp9":[3840,2160,60],"av1":[0,0,0],"hevc":[...]} */
+              /** JSON like {"avc":[1920,1080,60],"vp9":[3840,2160,60],"av1":[0,0,0],"hevc":[...]} (cached per device fingerprint) */
               private String decoderCaps() {
+                  final String fp = Build.FINGERPRINT + "|" + Build.VERSION.SDK_INT + "|caps2";
+                  try {
+                      SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+                      String cached = sp.getString("caps", null);
+                      if (cached != null && fp.equals(sp.getString("fp", null))) {
+                          Log.i(TAG, "decoder caps (cached) " + cached);
+                          return cached;
+                      }
+                  } catch (Throwable ignored) { }
+
                   String[][] fam = {
                           {"avc", "video/avc"}, {"hevc", "video/hevc"},
                           {"vp9", "video/x-vnd.on2.vp9"}, {"av1", "video/av01"}};
@@ -968,12 +1098,16 @@ jobs:
                       sb.append('"').append(fam[i][0]).append("\":[").append(b[0]).append(',').append(b[1]).append(',').append(b[2]).append(']');
                   }
                   sb.append('}');
-                  Log.i(TAG, "decoder caps " + sb);
-                  return sb.toString();
+                  String out = sb.toString();
+                  Log.i(TAG, "decoder caps " + out);
+                  try {
+                      getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("caps", out).putString("fp", fp).apply();
+                  } catch (Throwable ignored) { }
+                  return out;
               }
 
 
-              /** Wraps the built TizenTube bundle so it runs once, as soon as <body> exists. */
+              /** Wraps the built TizenTube bundle so it runs once, as soon as <body> exists. (Runs on the worker thread.) */
               private String buildBootJs() {
                   String bundle = readAsset("userScript.js");
                   String fix = readAsset("fix.js");
@@ -1050,6 +1184,11 @@ jobs:
                   super.onNewIntent(intent);
                   setIntent(intent);
                   if (splash != null && !splashDone) endSplash();
+                  if (!bootReady) {
+                      // boot script not built yet: keep the newest request, onBootReady() will handle it
+                      launchIntent = intent;
+                      return;
+                  }
                   routeIntent(intent, false);
               }
 
@@ -1243,11 +1382,15 @@ jobs:
 
               @Override
               public boolean dispatchKeyEvent(KeyEvent e) {
-                  // splash is playing: swallow every key so it always plays to the end
-                  if (splash != null && !splashDone) return true;
-
                   int k = e.getKeyCode();
                   boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+
+                  // splash is up: swallow every key so the video always plays to the end.
+                  // Once the video is over and we are only waiting for YouTube, BACK may still close the app.
+                  if (splash != null && !splashDone) {
+                      if (videoDone && k == KeyEvent.KEYCODE_BACK && down && e.getRepeatCount() == 0) finish();
+                      return true;
+                  }
 
                   // Remote colour buttons -> Tizen colour key codes used by TizenTube (settings, speed, ...)
                   int tizenCode = 0;
@@ -1304,8 +1447,11 @@ jobs:
 
               @Override
               public void onBackPressed() {
-                  // Touch / gesture back (ignored while the splash plays)
-                  if (splash != null && !splashDone) return;
+                  // Touch / gesture back: ignored while the splash video plays, may exit while only waiting for YouTube
+                  if (splash != null && !splashDone) {
+                      if (videoDone) finish();
+                      return;
+                  }
                   handleBack();
               }
 
@@ -1318,6 +1464,12 @@ jobs:
                           offlineShown = false;
                           web.loadUrl(START_URL);
                       });
+                  }
+
+                  /** Called by fix.js once YouTube's UI is really on screen: lets the native splash go away. */
+                  @JavascriptInterface
+                  public void ready() {
+                      ui.post(MainActivity.this::markPageReady);
                   }
 
                   @JavascriptInterface
@@ -1333,7 +1485,8 @@ jobs:
              1) Hides the <video> from the moment a new video starts loading until its first new frame is
                 presented, so the previous video's last frame never flashes when switching videos.
              2) Mirrors the player state onto <html> as class "tt-paused" (used by custom.css to swap
-                the "now playing" equalizer between animated and static). */
+                the "now playing" equalizer between animated and static).
+             3) Tells the app when the YouTube UI is really on screen (native splash waits for this). */
           (function () {
             var root = document.documentElement;
 
@@ -1388,6 +1541,33 @@ jobs:
             }
             scan();
             setInterval(scan, 400);
+
+            /* ---- 3) "UI is on screen" signal for the native splash ----
+               ready = a focused element exists (home / who's watching / any menu)
+                    OR a video already has a frame and plays (opened from a video link)
+                    OR the DOM is big enough to be a rendered app (fallback).
+               The app has its own 15 s safety net, so a missed signal can never leave the splash stuck. */
+            (function () {
+              var sent = false;
+              function isReady() {
+                try {
+                  if (document.querySelector('.zylon-focus')) return true;
+                  var vs = document.getElementsByTagName('video');
+                  for (var i = 0; i < vs.length; i++) {
+                    if (vs[i].readyState >= 2 && !vs[i].paused) return true;
+                  }
+                  return document.getElementsByTagName('*').length > 500;
+                } catch (e) { return false; }
+              }
+              var iv = setInterval(function () {
+                if (sent) { clearInterval(iv); return; }
+                if (!isReady()) return;
+                sent = true;
+                clearInterval(iv);
+                // give the first frame a moment to be painted before the splash is removed
+                setTimeout(function () { try { TTAndroid.ready(); } catch (e) {} }, 200);
+              }, 100);
+            })();
           })();
           EOF_FIX
 
@@ -1512,11 +1692,13 @@ jobs:
               return true;
             }
 
-            // C1) MediaSource.isTypeSupported - what YouTube TV uses to decide which formats exist
+            // C1) MediaSource.isTypeSupported - what YouTube TV uses to decide which formats exist.
+            //     YouTube asks hundreds of times at start-up: the answers are memoised (they never change per device).
             try {
               if (window.MediaSource && MediaSource.isTypeSupported) {
                 var ots = MediaSource.isTypeSupported.bind(MediaSource);
-                MediaSource.isTypeSupported = function (t) {
+                var tsCache = Object.create(null);
+                var tsInner = function (t) {
                   try {
                     var f = famOf(t);
                     if (!f) return ots(t);
@@ -1525,20 +1707,34 @@ jobs:
                     return !!(ots(t) || ots(strip(t)));   // Chrome does not know width=/height=: check the codec alone
                   } catch (e) { return false; }
                 };
+                MediaSource.isTypeSupported = function (t) {
+                  var key = String(t);
+                  var hit = tsCache[key];
+                  if (hit !== undefined) return hit;
+                  return (tsCache[key] = tsInner(t));
+                };
               }
             } catch (e) {}
 
-            // C2) <video>.canPlayType
+            // C2) <video>.canPlayType (memoised per element type + string)
             try {
               var ocp = HTMLMediaElement.prototype.canPlayType;
+              var cpCache = Object.create(null);
               HTMLMediaElement.prototype.canPlayType = function (t) {
+                var key = (this && this.tagName ? this.tagName : '') + '|' + String(t);
+                var hit = cpCache[key];
+                if (hit !== undefined) return hit;
+                var r;
                 try {
                   var f = famOf(t);
-                  if (!f) return ocp.call(this, t);
-                  var d = dims(t);
-                  if (!allow(f, d[0], d[1], fpsOf(t))) return '';
-                  return ocp.call(this, t) || ocp.call(this, strip(t));
-                } catch (e) { return ''; }
+                  if (!f) r = ocp.call(this, t);
+                  else {
+                    var d = dims(t);
+                    if (!allow(f, d[0], d[1], fpsOf(t))) r = '';
+                    else r = ocp.call(this, t) || ocp.call(this, strip(t));
+                  }
+                } catch (e) { r = ''; }
+                return (cpCache[key] = r);
               };
             } catch (e) {}
 
@@ -1587,7 +1783,7 @@ jobs:
           }
 
           /* 0b) Turn OFF YouTube's built-in web splash (the base64 PNG inside div#loader.splash-screen-loader).
-                 The native splash video in the app replaces it. */
+                 The native splash video in the app replaces it (and stays on screen until the UI is ready). */
           #loader,
           .splash-screen-loader {
             display: none !important;
