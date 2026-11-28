@@ -3,6 +3,12 @@ name: Build TizenTube Android APK
 # Put this file at: .github/workflows/build-android-apk.yml
 # Run: Actions tab -> "Build TizenTube Android APK" -> Run workflow
 # Result: artifact "TizenTube-Android-APK" (zip containing the .apk)
+#
+# The app installs as com.google.android.youtube.tv (the package id of YouTube for Android TV / Google TV), so the
+# remote's YouTube button and Google Assistant open THIS app. Android refuses two apps with one package id and
+# different signatures: remove the original first, e.g.
+#   adb shell pm uninstall -k --user 0 com.google.android.youtube.tv   (then install this APK)
+# If the original is a protected system app on your device, the install is rejected (INSTALL_FAILED_UPDATE_INCOMPATIBLE).
 
 on:
   workflow_dispatch:
@@ -268,7 +274,7 @@ jobs:
               compileSdk 34
 
               defaultConfig {
-                  applicationId 'youtube.ayush8481'
+                  applicationId 'com.google.android.youtube.tv'
                   minSdk 21
                   targetSdk 34
                   versionCode verCode
@@ -331,8 +337,8 @@ jobs:
                   android:hardwareAccelerated="true"
                   android:theme="@style/AppTheme">
 
-                  <!-- icon + banner + label are repeated on the activity: Fire OS / Android TV launchers read
-                       the launcher ACTIVITY first, and fall back to the square icon if no banner is found there -->
+                  <!-- The activity itself is not a launcher entry: the alias below is (see its comment).
+                       Everything that carries something to play arrives here: video links and voice search. -->
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
@@ -343,18 +349,70 @@ jobs:
                       android:screenOrientation="sensorLandscape"
                       android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density">
 
+                      <!-- video links used by the Assistant, Cast and other apps: vnd.youtube:ID, youtube://www.youtube.com/watch?v=ID -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="vnd.youtube" />
+                          <data android:scheme="vnd.youtube.launch" />
+                          <data android:scheme="youtube" />
+                      </intent-filter>
+
+                      <!-- web links: youtube.com/watch, youtu.be, shorts, live, playlist -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="https" />
+                          <data android:scheme="http" />
+                          <data android:host="www.youtube.com" />
+                          <data android:host="youtube.com" />
+                          <data android:host="m.youtube.com" />
+                          <data android:host="youtu.be" />
+                      </intent-filter>
+
+                      <!-- Google Assistant / TV voice search: "play ... on YouTube", "search ... on YouTube" -->
+                      <intent-filter>
+                          <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="com.google.android.gms.actions.SEARCH_ACTION" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEARCH" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                  </activity>
+
+                  <!-- The launcher entry. Its class name is the one the real YouTube for Android TV uses, so a remote YouTube
+                       button, "adb shell am start -n com.google.android.youtube.tv/com.google.android.apps.youtube.tv.activity.ShellActivity"
+                       and the Assistant's "open YouTube" all land here, whether they start the app by package or by component.
+                       icon + banner + label are repeated: TV launchers read the launcher entry first and fall back to the
+                       square icon when no banner is found there. -->
+                  <activity-alias
+                      android:name="com.google.android.apps.youtube.tv.activity.ShellActivity"
+                      android:targetActivity=".MainActivity"
+                      android:exported="true"
+                      android:label="You Tube"
+                      android:icon="@mipmap/ic_launcher"
+                      android:banner="@drawable/banner">
+
                       <!-- phone / tablet launcher (square icon) -->
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
 
-                      <!-- TV launcher (Fire TV / Android TV): uses the 16:9 banner -->
+                      <!-- TV launcher (Fire TV / Android TV / Google TV): uses the 16:9 banner -->
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
                       </intent-filter>
-                  </activity>
+                  </activity-alias>
+
               </application>
           </manifest>
           EOF_MANIFEST
@@ -376,6 +434,7 @@ jobs:
           package com.local.tizentube;
 
           import android.app.Activity;
+          import android.content.Intent;
           import android.graphics.Bitmap;
           import android.graphics.Color;
           import android.media.MediaCodecInfo;
@@ -416,6 +475,7 @@ jobs:
           import java.io.InputStream;
           import java.net.HttpURLConnection;
           import java.net.URL;
+          import java.net.URLEncoder;
           import java.nio.charset.StandardCharsets;
           import java.util.Arrays;
           import java.util.HashMap;
@@ -502,7 +562,9 @@ jobs:
                   setupWebView();
 
                   goImmersive();
-                  web.loadUrl(START_URL);
+                  // plain launch (remote YouTube button, launcher icon) -> home; a video link or a voice search -> that video
+                  routeIntent(getIntent(), true);
+                  setIntent(new Intent(Intent.ACTION_MAIN));   // a later recreate() must not replay the request
 
                   // added last so it sits on top of everything; the page loads behind it
                   playSplash();
@@ -810,7 +872,7 @@ jobs:
                   }
               }
 
-              /** Stops WebView from sending "X-Requested-With: youtube.ayush8481" to every site (WebView 111+). */
+              /** Stops WebView from sending "X-Requested-With: <package id>" to every site (WebView 111+). */
               private void stripRequestedWithHeader(WebSettings s) {
                   try {
                       if (WebViewFeature.isFeatureSupported("REQUESTED_WITH_HEADER_ALLOW_LIST")) {
@@ -971,6 +1033,199 @@ jobs:
                       return "";
                   }
               }
+
+              // ------------------------------------------------------------------ remote YouTube button / video links / Google Assistant
+
+              private static final String TV_BASE = "https://www.youtube.com/tv";
+              private static final String ACTION_MEDIA_PLAY_FROM_SEARCH = "android.media.action.MEDIA_PLAY_FROM_SEARCH";
+              private static final String ACTION_GMS_SEARCH = "com.google.android.gms.actions.SEARCH_ACTION";
+              // Only used for the one search request the app makes itself (voice query -> video id). Generic on purpose.
+              private static final String SEARCH_UA =
+                      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+              private static final Pattern VIDEO_ID = Pattern.compile("^[A-Za-z0-9_-]{11}$");
+
+              /** Already running (singleTask) and something new arrives: the YouTube button, a voice command, a shared link. */
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  if (splash != null && !splashDone) endSplash();
+                  routeIntent(intent, false);
+              }
+
+              /**
+               * Decides what an incoming intent means.
+               *   video / playlist link          -> open that video in YouTube TV
+               *   voice or text search           -> find the best matching video and play it
+               *   anything else (YouTube button) -> home on a cold start, stay where we are if already open
+               */
+              private void routeIntent(Intent in, boolean cold) {
+                  String url = null, query = null;
+                  try {
+                      if (in != null) {
+                          String action = in.getAction();
+                          Uri d = in.getData();
+                          if (Intent.ACTION_VIEW.equals(action) && d != null) {
+                              url = urlFromUri(d);
+                              if (url == null) query = queryFromUri(d);                  // youtube.com/results?search_query=...
+                          } else if (ACTION_MEDIA_PLAY_FROM_SEARCH.equals(action)
+                                  || ACTION_GMS_SEARCH.equals(action)
+                                  || Intent.ACTION_SEARCH.equals(action)) {
+                              query = queryFromExtras(in);
+                          }
+                      }
+                  } catch (Throwable t) {
+                      Log.w(TAG, "intent not understood", t);
+                  }
+
+                  if (url != null) {
+                      Log.i(TAG, "open " + url);
+                      loadTv(url);
+                  } else if (query != null) {
+                      resolveAndPlay(query, cold);
+                  } else if (cold) {
+                      web.loadUrl(START_URL);
+                  }
+              }
+
+              private void loadTv(String url) {
+                  offlineShown = false;
+                  web.loadUrl(url);
+              }
+
+              /** Search text sent by Google Assistant / the TV's voice search / a SEARCH intent. */
+              private static String queryFromExtras(Intent in) {
+                  String q = in.getStringExtra(android.app.SearchManager.QUERY);
+                  if (q == null || q.trim().isEmpty()) q = in.getStringExtra("android.intent.extra.title");
+                  if (q == null || q.trim().isEmpty()) return null;
+                  return q.trim();
+              }
+
+              private static boolean isYoutubeHost(String host) {
+                  return host.equals("youtu.be") || host.equals("youtube.com") || host.endsWith(".youtube.com");
+              }
+
+              private static String queryFromUri(Uri d) {
+                  try {
+                      String host = d.getHost() == null ? "" : d.getHost().toLowerCase(Locale.US);
+                      if (!isYoutubeHost(host) || d.isOpaque()) return null;
+                      List<String> seg = d.getPathSegments();
+                      if (seg.isEmpty() || !"results".equals(seg.get(0))) return null;
+                      String q = d.getQueryParameter("search_query");
+                      if (q == null) q = d.getQueryParameter("q");
+                      return (q == null || q.trim().isEmpty()) ? null : q.trim();
+                  } catch (Throwable t) {
+                      return null;
+                  }
+              }
+
+              /** vnd.youtube:ID, vnd.youtube://ID?list=..., youtube://www.youtube.com/watch?v=ID, https://youtu.be/ID, /shorts/ID ... */
+              private static String urlFromUri(Uri d) {
+                  String scheme = d.getScheme() == null ? "" : d.getScheme().toLowerCase(Locale.US);
+                  String id = null, list = null, t = null;
+
+                  if (scheme.equals("vnd.youtube") || scheme.equals("vnd.youtube.launch")) {
+                      String ssp = d.getSchemeSpecificPart();                // "ID", "//ID" or "ID?list=..." (opaque URI)
+                      if (ssp == null) ssp = "";
+                      while (ssp.startsWith("/")) ssp = ssp.substring(1);
+                      String qs = "";
+                      int q = ssp.indexOf('?');
+                      if (q >= 0) { qs = ssp.substring(q + 1); ssp = ssp.substring(0, q); }
+                      int sl = ssp.indexOf('/');
+                      if (sl >= 0) ssp = ssp.substring(0, sl);
+                      id = ssp;
+                      Uri qu = Uri.parse("http://x/?" + qs);
+                      list = qu.getQueryParameter("list");
+                      t = qu.getQueryParameter("t");
+                  } else if (scheme.equals("http") || scheme.equals("https") || scheme.equals("youtube")) {
+                      String host = d.getHost() == null ? "" : d.getHost().toLowerCase(Locale.US);
+                      if (!isYoutubeHost(host) || d.isOpaque()) return null;
+                      List<String> seg = d.getPathSegments();
+                      list = d.getQueryParameter("list");
+                      t = d.getQueryParameter("t");
+                      if (t == null) t = d.getQueryParameter("start");
+                      if (host.equals("youtu.be")) {
+                          if (!seg.isEmpty()) id = seg.get(0);
+                      } else if (!seg.isEmpty()) {
+                          String p0 = seg.get(0);
+                          if (p0.equals("watch") || p0.equals("tv")) id = d.getQueryParameter("v");
+                          else if ((p0.equals("shorts") || p0.equals("live") || p0.equals("embed") || p0.equals("v")) && seg.size() > 1) id = seg.get(1);
+                      }
+                  } else {
+                      return null;
+                  }
+
+                  if (id != null && !VIDEO_ID.matcher(id).matches()) id = null;
+                  if (list != null && !list.matches("[A-Za-z0-9_-]{10,60}")) list = null;
+                  if (id == null && list == null) return null;
+
+                  StringBuilder sb = new StringBuilder(TV_BASE).append('?');
+                  if (id != null) sb.append("v=").append(id);
+                  if (list != null) sb.append(id != null ? "&list=" : "list=").append(list);
+                  if (id != null && t != null && t.matches("\\d{1,6}s?")) sb.append("&t=").append(t.replace("s", "")).append('s');
+                  return sb.toString();
+              }
+
+              /** A spoken / typed query -> best matching video -> played in YouTube TV. */
+              private void resolveAndPlay(final String query, final boolean cold) {
+                  Log.i(TAG, "search request (" + query.length() + " chars)");
+                  new Thread(() -> {
+                      String id = null;
+                      String direct = null;
+                      try {
+                          // the "query" can itself be a link or a bare video id
+                          if (query.startsWith("http") || query.startsWith("vnd.youtube")) direct = urlFromUri(Uri.parse(query));
+                          else if (VIDEO_ID.matcher(query).matches() && !query.contains(" ")) direct = TV_BASE + "?v=" + query;
+                          if (direct == null) id = firstVideoId(query);
+                      } catch (Throwable t) {
+                          Log.w(TAG, "search lookup failed", t);
+                      }
+                      final String target = direct != null ? direct : (id != null ? TV_BASE + "?v=" + id : null);
+                      ui.post(() -> {
+                          if (isFinishing()) return;
+                          if (target != null) {
+                              loadTv(target);
+                          } else {
+                              Toast.makeText(MainActivity.this, "No video found for: " + query, Toast.LENGTH_LONG).show();
+                              if (cold) web.loadUrl(START_URL);
+                          }
+                      });
+                  }, "tt-search").start();
+              }
+
+              /** Top real video of a YouTube search (ads, shorts and channels are skipped). Runs on a worker thread. */
+              private static String firstVideoId(String q) throws Exception {
+                  String[] filters = {"&sp=EgIQAQ%253D%253D", ""};      // first "videos only", then unfiltered
+                  for (String sp : filters) {
+                      HttpURLConnection c = null;
+                      try {
+                          c = (HttpURLConnection) new URL("https://www.youtube.com/results?search_query="
+                                  + URLEncoder.encode(q, "UTF-8") + sp).openConnection();
+                          c.setConnectTimeout(8000);
+                          c.setReadTimeout(12000);
+                          c.setRequestProperty("User-Agent", SEARCH_UA);
+                          c.setRequestProperty("Accept-Language", Locale.getDefault().toLanguageTag());   // language is the one thing we share
+                          c.setRequestProperty("Cookie", "CONSENT=YES+1; SOCS=CAI");                     // skips the EU consent page
+                          if (c.getResponseCode() != 200) continue;
+
+                          ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                          try (InputStream in = c.getInputStream()) {
+                              byte[] buf = new byte[16384];
+                              int n, total = 0;
+                              while ((n = in.read(buf)) > 0 && total < 3000000) { bo.write(buf, 0, n); total += n; }
+                          }
+                          String body = new String(bo.toByteArray(), StandardCharsets.UTF_8);
+                          Matcher m = Pattern.compile("\"videoRenderer\":\\{\"videoId\":\"([A-Za-z0-9_-]{11})\"").matcher(body);
+                          if (m.find()) return m.group(1);
+                          m = Pattern.compile("\"videoId\":\"([A-Za-z0-9_-]{11})\"").matcher(body);
+                          if (m.find()) return m.group(1);
+                      } finally {
+                          if (c != null) c.disconnect();
+                      }
+                  }
+                  return null;
+              }
+
 
               // ------------------------------------------------------------------ keys
 
