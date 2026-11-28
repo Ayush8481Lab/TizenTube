@@ -1,97 +1,1015 @@
-name: Build TizenTube Standalone and Release
+name: Build TizenTube Android APK
 
+# Put this file at: .github/workflows/build-android-apk.yml
+# Run: Actions tab -> "Build TizenTube Android APK" -> Run workflow
+# Result: artifact "TizenTube-Android-APK" (zip containing the .apk)
 
 on:
+  workflow_dispatch:
+    inputs:
+      user_agent:
+        description: "User-Agent sent to YouTube TV"
+        type: choice
+        default: tv
+        options:
+          - tv
+          - amazon
+          - safari
+          - playstation
+      cap_button:
+        description: "Include the CAP (UI capture) button"
+        type: boolean
+        default: true
   push:
-    tags:
-      - 'v*.*.*'
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      UA_KEY: ${{ inputs.user_agent || 'tv' }}
+      CAP_ENABLED: ${{ format('{0}', inputs.cap_button) == 'false' && 'false' || 'true' }}
+
     steps:
-      - name: Clone repo with full history and tags
+      - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # fetch full history for tags
-          fetch-tags: true
-      
-      - name: Fetch tags (safety)
+
+      - name: Locate TizenTube folder (works from repo root or any subfolder)
         run: |
-          git fetch --tags --force --prune
-      - name: Determine release tag
-        id: version
-        run: |
-          TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
-          if [ -z "$TAG" ]; then
-            echo "No tags found; deriving from config.xml or fallback"
-            if [ -f standalone/config.xml ]; then
-              # Extract version from config.xml's version attribute
-              CFG_VER=$(sed -n 's/.*version="\([^"]*\)".*/\1/p' standalone/config.xml | head -n1)
-              if [ -n "$CFG_VER" ]; then
-                TAG=v$CFG_VER
-              else
-                TAG=v0.0.0-${GITHUB_SHA:0:7}
-              fi
-            else
-              TAG=v0.0.0-${GITHUB_SHA:0:7}
-            fi
+          RC=$(find . -type f -path '*/mods/rollup.config.js' -not -path '*/node_modules/*' | head -n1)
+          if [ -z "$RC" ]; then
+            echo "::error::Could not find mods/rollup.config.js - TizenTube source is not in this repo."
+            echo "Repo contents:"; ls -la; find . -maxdepth 3 -not -path './.git/*' | head -80
+            exit 1
           fi
-          echo "RELEASE_VERSION=$TAG" >> $GITHUB_ENV
+          ROOT=$(cd "$(dirname "$RC")/.." && pwd)
+          echo "TT_ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "TizenTube root: $ROOT"
 
-      - name: Install modules, transpile service and build service for DIAL
-        working-directory: service
-        run: |
-          npm install
-          npx rollup -c rollup.config.js
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
 
-      - name: Install modules, transpile service and build service
-        working-directory: standalone/service
+      - name: Build TizenTube userscript (mods -> dist/userScript.js)
         run: |
-          npm install
-          npm install -g @vercel/ncc https://github.com/reisxd/tizen.js/tarball/main
+          cd "$TT_ROOT/mods"
+          npm ci --no-audit --no-fund || npm install --no-audit --no-fund
           npm run build
+          test -s "$TT_ROOT/dist/userScript.js"
+          ls -lh "$TT_ROOT/dist/userScript.js"
 
-      - name: Prepare Tizen Certificate
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0"
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Read app version
         run: |
-          echo "${{ secrets.TIZEN_AUTHOR_KEY }}" | base64 -d > "${GITHUB_WORKSPACE}/TizenTube-author.p12"
+          VER=$(grep -oP '<widget[^>]*\sversion="\K[^"]+' "$TT_ROOT/standalone/config.xml" 2>/dev/null | head -n1 || true)
+          if [ -z "$VER" ]; then VER="1.0.0"; fi
+          echo "APP_VER=$VER" >> "$GITHUB_ENV"
+          echo "App version: $VER"
 
-      - name: Build TizenTube Cobalt
-        working-directory: standalone
+      - name: Generate Android project
         run: |
-          mkdir release
-          tizenjs build . -t wgt -o release/TizenTubeCobalt.wgt --author "${GITHUB_WORKSPACE}/TizenTube-author.p12" --authorPwd '${{ secrets.TIZEN_AUTHOR_KEY_PW }}' -p public --ignore node_modules,/.*\.wgt$/,/userwidget/,/release/
+          set -e
+          P=android-app
+          mkdir -p $P/app/src/main/java/com/local/tizentube
+          mkdir -p $P/app/src/main/assets
+          mkdir -p $P/app/src/main/res/values
+          mkdir -p $P/app/src/main/res/mipmap-xxxhdpi
+          mkdir -p $P/app/src/main/res/drawable-xhdpi
 
-      - name: Change config.xml to use http://tizentube:8101 as the proxy server for Cobalt
-        working-directory: standalone/service
+          cat > $P/settings.gradle <<'EOF_SETTINGS'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "TizenTubeAndroid"
+          include(":app")
+          EOF_SETTINGS
+
+          cat > $P/build.gradle <<'EOF_ROOT'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF_ROOT
+
+          cat > $P/gradle.properties <<'EOF_PROPS'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF_PROPS
+
+          cat > $P/app/build.gradle <<'EOF_APP'
+          plugins {
+              id 'com.android.application'
+          }
+
+          def capEnabled = (project.findProperty('capEnabled') ?: 'true').toString()
+          def uaKey      = (project.findProperty('uaKey') ?: 'tv').toString()
+          def verName    = (project.findProperty('verName') ?: '1.0.0').toString()
+          def verCode    = (project.findProperty('verCode') ?: '1').toString().toInteger()
+
+          android {
+              namespace 'com.local.tizentube'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.local.tizentube'
+                  minSdk 21
+                  targetSdk 34
+                  versionCode verCode
+                  versionName verName
+                  buildConfigField 'boolean', 'CAP_ENABLED', capEnabled
+                  buildConfigField 'String', 'UA_KEY', '"' + uaKey + '"'
+              }
+
+              signingConfigs {
+                  release {
+                      storeFile file(System.getenv('KS_FILE') ?: 'missing.p12')
+                      storePassword System.getenv('KS_PASS') ?: ''
+                      keyAlias System.getenv('KS_ALIAS') ?: ''
+                      keyPassword System.getenv('KS_PASS') ?: ''
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      shrinkResources false
+                      signingConfig signingConfigs.release
+                  }
+              }
+
+              buildFeatures {
+                  buildConfig true
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              lint {
+                  checkReleaseBuilds false
+                  abortOnError false
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.webkit:webkit:1.11.0'
+          }
+          EOF_APP
+
+          cat > $P/app/src/main/AndroidManifest.xml <<'EOF_MANIFEST'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission
+                  android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+                  android:maxSdkVersion="28" />
+
+              <uses-feature android:name="android.software.leanback" android:required="false" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@mipmap/ic_launcher"
+                  android:banner="@drawable/banner"
+                  android:label="TizenTube"
+                  android:hardwareAccelerated="true"
+                  android:theme="@style/AppTheme">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_MANIFEST
+
+          cat > $P/app/src/main/res/values/styles.xml <<'EOF_STYLES'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@android:color/black</item>
+                  <item name="android:windowFullscreen">true</item>
+                  <item name="android:windowContentOverlay">@null</item>
+                  <item name="android:statusBarColor">@android:color/black</item>
+                  <item name="android:navigationBarColor">@android:color/black</item>
+              </style>
+          </resources>
+          EOF_STYLES
+
+          cat > $P/app/src/main/java/com/local/tizentube/MainActivity.java <<'EOF_JAVA'
+          package com.local.tizentube;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.pm.PackageManager;
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.MediaStore;
+          import android.util.Log;
+          import android.view.Gravity;
+          import android.view.KeyEvent;
+          import android.view.PixelCopy;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.webkit.ConsoleMessage;
+          import android.webkit.CookieManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.RenderProcessGoneDetail;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceError;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.FrameLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import androidx.webkit.WebViewCompat;
+          import androidx.webkit.WebViewFeature;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.text.SimpleDateFormat;
+          import java.util.Arrays;
+          import java.util.Date;
+          import java.util.HashSet;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity {
+
+              private static final String TAG = "TizenTube";
+              private static final String START_URL = "https://www.youtube.com/tv";
+
+              // ---- User-Agent presets (chosen at build time: UA_KEY) ----
+              private static final String UA_TV =
+                      "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.5) AppleWebKit/537.36 (KHTML, like Gecko) 85.0.4183.93/6.5 TV Safari/537.36";
+              private static final String UA_AMAZON =
+                      "Mozilla/5.0 (Linux; Android 7.1.2; AFTMM Build/NS6294) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/89.0.4389.90 Safari/537.36";
+              private static final String UA_SAFARI =
+                      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/4.0 Safari/605.1.15";
+              private static final String UA_PLAYSTATION =
+                      "Mozilla/5.0 (PlayStation; PlayStation 5/2.26) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.0 Safari/605.1.15";
+
+              private final Handler ui = new Handler(Looper.getMainLooper());
+
+              private FrameLayout root;
+              private WebView web;
+              private TextView capBtn;
+
+              private String bootJs;
+              private String capJs;
+              private boolean docStartInjected = false;
+              private boolean offlineShown = false;
+
+              private volatile Bitmap pendingShot;
+              private volatile boolean capBusy = false;
+              private boolean askedStoragePerm = false;
+
+              private boolean backLongHandled = false;
+              private long lastBackPressed = 0;
+
+              private interface ShotCallback {
+                  void done(Bitmap b);
+              }
+
+              // ------------------------------------------------------------------ lifecycle
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+                  root = new FrameLayout(this);
+                  root.setBackgroundColor(Color.BLACK);
+
+                  web = new WebView(this);
+                  web.setBackgroundColor(Color.BLACK);
+                  root.addView(web, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  setContentView(root);
+
+                  bootJs = buildBootJs();
+                  capJs = readAsset("cap.js");
+
+                  setupWebView();
+
+                  if (BuildConfig.CAP_ENABLED) {
+                      addCapButton();
+                  }
+
+                  goImmersive();
+                  web.loadUrl(START_URL);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  web.onResume();
+                  goImmersive();
+              }
+
+              @Override
+              protected void onPause() {
+                  web.onPause();
+                  CookieManager.getInstance().flush();
+                  super.onPause();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  ui.removeCallbacksAndMessages(null);
+                  if (web != null) {
+                      root.removeView(web);
+                      web.destroy();
+                  }
+                  super.onDestroy();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) goImmersive();
+              }
+
+              @SuppressWarnings("deprecation")
+              private void goImmersive() {
+                  getWindow().getDecorView().setSystemUiVisibility(
+                          View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                  | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                                  | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                  | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                  | View.SYSTEM_UI_FLAG_FULLSCREEN
+                                  | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+              }
+
+              // ------------------------------------------------------------------ WebView
+
+              private String pickUserAgent() {
+                  String k = BuildConfig.UA_KEY;
+                  if ("amazon".equals(k)) return UA_AMAZON;
+                  if ("safari".equals(k)) return UA_SAFARI;
+                  if ("playstation".equals(k)) return UA_PLAYSTATION;
+                  return UA_TV;
+              }
+
+              @SuppressWarnings({"deprecation", "SetJavaScriptEnabled"})
+              private void setupWebView() {
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+                  s.setSupportZoom(false);
+                  s.setBuiltInZoomControls(false);
+                  s.setCacheMode(WebSettings.LOAD_DEFAULT);
+                  s.setUserAgentString(pickUserAgent());
+
+                  CookieManager cm = CookieManager.getInstance();
+                  cm.setAcceptCookie(true);
+                  cm.setAcceptThirdPartyCookies(web, true);
+
+                  web.setFocusable(true);
+                  web.setFocusableInTouchMode(true);
+                  web.requestFocus();
+                  web.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                  web.setVerticalScrollBarEnabled(false);
+                  web.setHorizontalScrollBarEnabled(false);
+
+                  web.addJavascriptInterface(new Bridge(), "TTAndroid");
+
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onConsoleMessage(ConsoleMessage m) {
+                          Log.d("TTWeb", m.message() + " [" + m.sourceId() + ":" + m.lineNumber() + "]");
+                          return true;
+                      }
+
+                      // Plain black instead of the grey WebView video poster.
+                      @Override
+                      public Bitmap getDefaultVideoPoster() {
+                          Bitmap b = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+                          b.eraseColor(Color.BLACK);
+                          return b;
+                      }
+                  });
+
+                  // Preferred: run the TizenTube userscript before any YouTube script (needed for ad blocking).
+                  try {
+                      if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                          WebViewCompat.addDocumentStartJavaScript(web, bootJs,
+                                  new HashSet<>(Arrays.asList("https://www.youtube.com", "https://youtube.com")));
+                          docStartInjected = true;
+                      }
+                  } catch (Throwable t) {
+                      Log.w(TAG, "document-start injection unavailable, falling back", t);
+                  }
+
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public void onPageStarted(WebView v, String url, Bitmap favicon) {
+                          if (url != null && url.contains("youtube.com")) {
+                              offlineShown = false;
+                              if (!docStartInjected) {
+                                  v.evaluateJavascript(bootJs, null);
+                              }
+                          }
+                      }
+
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          String host = r.getUrl().getHost();
+                          if (host == null) return true;
+                          return !(host.endsWith("youtube.com")
+                                  || host.endsWith("google.com")
+                                  || host.endsWith("gstatic.com")
+                                  || host.endsWith("googleusercontent.com")
+                                  || host.endsWith("ytimg.com")
+                                  || host.endsWith("youtu.be")
+                                  || host.equals("offline.local"));
+                      }
+
+                      @Override
+                      public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+                          if (r.isForMainFrame() && isNetworkError(e.getErrorCode())) showOffline();
+                      }
+
+                      @Override
+                      @SuppressWarnings("deprecation")
+                      public void onReceivedError(WebView v, int code, String desc, String failingUrl) {
+                          if (Build.VERSION.SDK_INT < 23 && isNetworkError(code)) showOffline();
+                      }
+
+                      @Override
+                      public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail d) {
+                          ui.post(MainActivity.this::recreate);
+                          return true;
+                      }
+                  });
+              }
+
+              private static boolean isNetworkError(int code) {
+                  return code == WebViewClient.ERROR_HOST_LOOKUP
+                          || code == WebViewClient.ERROR_CONNECT
+                          || code == WebViewClient.ERROR_TIMEOUT
+                          || code == WebViewClient.ERROR_IO;
+              }
+
+              private void showOffline() {
+                  if (offlineShown) return;
+                  offlineShown = true;
+                  String html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+                          + "<body style='background:#000;color:#fff;font-family:sans-serif;display:flex;"
+                          + "flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0'>"
+                          + "<h2 style='margin:0 0 8px'>No internet connection</h2>"
+                          + "<p style='opacity:.7;margin:0 0 28px'>Check your network and try again</p>"
+                          + "<button id='r' autofocus onclick='TTAndroid.retry()' "
+                          + "style='font-size:22px;padding:14px 44px;border-radius:32px;border:0;background:#fff;color:#000'>Retry</button>"
+                          + "<script>document.getElementById('r').focus();</script>"
+                          + "</body></html>";
+                  web.loadDataWithBaseURL("https://offline.local/", html, "text/html", "utf-8", null);
+              }
+
+              /** Wraps the built TizenTube bundle so it runs once, as soon as <body> exists. */
+              private String buildBootJs() {
+                  String bundle = readAsset("userScript.js");
+                  return "(function(){if(window.__ttBoot)return;window.__ttBoot=1;"
+                          + "function run(){if(window.__ttRan)return;window.__ttRan=1;try{\n"
+                          + bundle
+                          + "\n}catch(e){try{TTAndroid.log('TizenTube init failed: '+e)}catch(_){}}}"
+                          + "if(document.body){run();return;}"
+                          + "var mo=new MutationObserver(function(){if(document.body){mo.disconnect();run();}});"
+                          + "mo.observe(document,{childList:true,subtree:true});"
+                          + "document.addEventListener('DOMContentLoaded',run);"
+                          + "})();";
+              }
+
+              private String readAsset(String name) {
+                  try (InputStream in = getAssets().open(name)) {
+                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                      byte[] buf = new byte[16384];
+                      int n;
+                      while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                      return new String(bo.toByteArray(), StandardCharsets.UTF_8);
+                  } catch (Exception e) {
+                      Log.e(TAG, "asset missing: " + name, e);
+                      return "";
+                  }
+              }
+
+              // ------------------------------------------------------------------ keys
+
+              private static String keyJs(int code, String key) {
+                  return "(function(){var t=document.activeElement||document.body;"
+                          + "['keydown','keyup'].forEach(function(n){"
+                          + "var e=new KeyboardEvent(n,{key:'" + key + "',bubbles:true,cancelable:true});"
+                          + "['keyCode','which'].forEach(function(p){Object.defineProperty(e,p,{get:function(){return " + code + "}})});"
+                          + "t.dispatchEvent(e);});})();";
+              }
+
+              private void sendKey(int code, String key) {
+                  web.evaluateJavascript(keyJs(code, key), null);
+              }
+
+              @Override
+              public boolean dispatchKeyEvent(KeyEvent e) {
+                  int k = e.getKeyCode();
+                  boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+
+                  // CAP shortcut for remotes: MENU or INFO
+                  if (BuildConfig.CAP_ENABLED && (k == KeyEvent.KEYCODE_MENU || k == KeyEvent.KEYCODE_INFO)) {
+                      if (down && e.getRepeatCount() == 0) startCapture();
+                      return true;
+                  }
+
+                  // Remote colour buttons -> Tizen colour key codes used by TizenTube (settings, speed, ...)
+                  int tizenCode = 0;
+                  if (k == KeyEvent.KEYCODE_PROG_RED) tizenCode = 403;
+                  else if (k == KeyEvent.KEYCODE_PROG_GREEN) tizenCode = 404;
+                  else if (k == KeyEvent.KEYCODE_PROG_YELLOW) tizenCode = 405;
+                  else if (k == KeyEvent.KEYCODE_PROG_BLUE) tizenCode = 406;
+                  if (tizenCode != 0) {
+                      if (down && e.getRepeatCount() == 0) sendKey(tizenCode, "Unidentified");
+                      return true;
+                  }
+
+                  // BACK: short press = Escape (YouTube "back"), long press = exit app
+                  if (k == KeyEvent.KEYCODE_BACK) {
+                      if (down) {
+                          if (e.getRepeatCount() == 0) backLongHandled = false;
+                          if (e.isLongPress() && !backLongHandled) {
+                              backLongHandled = true;
+                              finish();
+                          }
+                      } else if (!backLongHandled) {
+                          handleBackShort();
+                      }
+                      return true;
+                  }
+                  return super.dispatchKeyEvent(e);
+              }
+
+              private void handleBackShort() {
+                  if (offlineShown) {
+                      finish();
+                      return;
+                  }
+                  sendKey(27, "Escape");
+              }
+
+              @Override
+              public void onBackPressed() {
+                  // Touch / gesture back: Escape, double back within 0.6s exits
+                  long now = System.currentTimeMillis();
+                  if (offlineShown || now - lastBackPressed < 600) {
+                      finish();
+                      return;
+                  }
+                  lastBackPressed = now;
+                  sendKey(27, "Escape");
+              }
+
+              // ------------------------------------------------------------------ CAP (UI capture)
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              private void addCapButton() {
+                  capBtn = new TextView(this);
+                  capBtn.setText("CAP");
+                  capBtn.setTextColor(Color.WHITE);
+                  capBtn.setTextSize(12f);
+                  capBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                  capBtn.setGravity(Gravity.CENTER);
+                  capBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(0x99000000);
+                  bg.setCornerRadius(dp(20));
+                  bg.setStroke(dp(1), 0x66FFFFFF);
+                  capBtn.setBackground(bg);
+                  capBtn.setAlpha(0.75f);
+                  capBtn.setFocusable(false);
+                  capBtn.setOnClickListener(v -> startCapture());
+
+                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.TOP | Gravity.END);
+                  lp.setMargins(0, dp(16), dp(16), 0);
+                  root.addView(capBtn, lp);
+              }
+
+              private boolean hasLegacyStoragePerm() {
+                  return Build.VERSION.SDK_INT >= 29
+                          || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+              }
+
+              private void startCapture() {
+                  if (capBusy) return;
+
+                  if (Build.VERSION.SDK_INT >= 23 && !hasLegacyStoragePerm() && !askedStoragePerm) {
+                      askedStoragePerm = true;
+                      requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 77);
+                      toast("Allow storage, then press CAP again");
+                      return;
+                  }
+
+                  capBusy = true;
+                  pendingShot = null;
+                  if (capBtn != null) capBtn.setVisibility(View.INVISIBLE);
+                  toast("CAP: capturing...");
+
+                  // watchdog so the button never stays locked
+                  ui.postDelayed(() -> capBusy = false, 20000);
+
+                  ui.postDelayed(() -> takeShot(bmp -> {
+                      pendingShot = bmp;
+                      if (capBtn != null) capBtn.setVisibility(View.VISIBLE);
+                      web.evaluateJavascript(capJs, null);
+                  }), 250);
+              }
+
+              private void takeShot(final ShotCallback cb) {
+                  final View dv = getWindow().getDecorView();
+                  final int w = dv.getWidth();
+                  final int h = dv.getHeight();
+                  if (w <= 0 || h <= 0) {
+                      cb.done(null);
+                      return;
+                  }
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      try {
+                          final Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                          PixelCopy.request(getWindow(), bmp, result -> {
+                              if (result == PixelCopy.SUCCESS) cb.done(bmp);
+                              else cb.done(fallbackShot());
+                          }, ui);
+                          return;
+                      } catch (Throwable t) {
+                          Log.w(TAG, "PixelCopy failed", t);
+                      }
+                  }
+                  cb.done(fallbackShot());
+              }
+
+              private Bitmap fallbackShot() {
+                  try {
+                      Bitmap b = Bitmap.createBitmap(Math.max(1, web.getWidth()), Math.max(1, web.getHeight()), Bitmap.Config.ARGB_8888);
+                      web.draw(new Canvas(b));
+                      return b;
+                  } catch (Throwable t) {
+                      return null;
+                  }
+              }
+
+              private String saveFile(String name, String mime, byte[] data) {
+                  try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          ContentValues v = new ContentValues();
+                          v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                          v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                          v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TizenTubeCap");
+                          Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                          if (u == null) throw new IllegalStateException("MediaStore insert failed");
+                          try (OutputStream o = getContentResolver().openOutputStream(u)) {
+                              o.write(data);
+                          }
+                          return "Download/TizenTubeCap/" + name;
+                      } else {
+                          File dir;
+                          if (hasLegacyStoragePerm()) {
+                              dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "TizenTubeCap");
+                          } else {
+                              dir = new File(getExternalFilesDir(null), "cap");
+                          }
+                          //noinspection ResultOfMethodCallIgnored
+                          dir.mkdirs();
+                          File f = new File(dir, name);
+                          try (FileOutputStream o = new FileOutputStream(f)) {
+                              o.write(data);
+                          }
+                          return f.getAbsolutePath();
+                      }
+                  } catch (Exception e) {
+                      Log.e(TAG, "save failed: " + name, e);
+                      return null;
+                  }
+              }
+
+              private void toast(final String msg) {
+                  ui.post(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
+              }
+
+              private void finishCapture(String json, String html) {
+                  try {
+                      String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                      String base = "cap_" + ts;
+                      String where = null;
+                      int saved = 0;
+
+                      Bitmap shot = pendingShot;
+                      if (shot != null) {
+                          ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                          shot.compress(Bitmap.CompressFormat.PNG, 100, bo);
+                          String p = saveFile(base + ".png", "image/png", bo.toByteArray());
+                          if (p != null) { saved++; where = p; }
+                      }
+                      String pj = saveFile(base + ".json", "application/json", json.getBytes(StandardCharsets.UTF_8));
+                      if (pj != null) { saved++; where = pj; }
+                      String ph = saveFile(base + ".html", "text/html", html.getBytes(StandardCharsets.UTF_8));
+                      if (ph != null) { saved++; where = ph; }
+
+                      if (saved == 0) toast("CAP failed: could not save files");
+                      else toast("CAP saved (" + saved + " files)\n" + where.substring(0, where.lastIndexOf('/') + 1) + base + ".*");
+                  } catch (Throwable t) {
+                      Log.e(TAG, "capture failed", t);
+                      toast("CAP failed: " + t.getMessage());
+                  } finally {
+                      pendingShot = null;
+                      capBusy = false;
+                  }
+              }
+
+              // ------------------------------------------------------------------ JS bridge
+
+              private class Bridge {
+                  @JavascriptInterface
+                  public void onCapture(final String json, final String html) {
+                      new Thread(() -> finishCapture(json, html)).start();
+                  }
+
+                  @JavascriptInterface
+                  public void retry() {
+                      ui.post(() -> {
+                          offlineShown = false;
+                          web.loadUrl(START_URL);
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void log(String msg) {
+                      Log.i(TAG, msg);
+                  }
+              }
+          }
+          EOF_JAVA
+
+          cat > $P/app/src/main/assets/cap.js <<'EOF_CAP'
+          (function () {
+            function send(obj, html) {
+              try {
+                TTAndroid.onCapture(JSON.stringify(obj, null, 1), html || '');
+              } catch (e) {
+                try { TTAndroid.log('CAP send failed: ' + e); } catch (_) {}
+              }
+            }
+            try {
+              var MAX = 3500;
+              var SKIP = { SCRIPT: 1, STYLE: 1, META: 1, LINK: 1, HEAD: 1, NOSCRIPT: 1, TITLE: 1, BASE: 1,
+                           PATH: 1, DEFS: 1, CIRCLE: 1, RECT: 1, G: 1, USE: 1, LINEARGRADIENT: 1, STOP: 1, CLIPPATH: 1 };
+              var vw = window.innerWidth, vh = window.innerHeight;
+
+              function cls(el) {
+                var c = el.className;
+                return (typeof c === 'string' ? c : (c && c.baseVal) || '').trim();
+              }
+              function seg(el) {
+                var s = el.tagName.toLowerCase();
+                if (el.id) return s + '#' + el.id;
+                var c = cls(el).split(/\s+/).filter(Boolean).slice(0, 3);
+                if (c.length) s += '.' + c.join('.');
+                if (el.parentElement) {
+                  var i = 1, n = el;
+                  while ((n = n.previousElementSibling)) { if (n.tagName === el.tagName) i++; }
+                  s += ':nth-of-type(' + i + ')';
+                }
+                return s;
+              }
+              function path(el) {
+                var a = [], d = 0;
+                while (el && el.nodeType === 1 && el !== document.documentElement && d < 9) {
+                  a.unshift(seg(el));
+                  if (el.id) break;
+                  el = el.parentElement;
+                  d++;
+                }
+                return a.join(' > ');
+              }
+              function own(el) {
+                var t = '';
+                for (var n = el.firstChild; n; n = n.nextSibling) {
+                  if (n.nodeType === 3) t += n.nodeValue;
+                }
+                return t.replace(/\s+/g, ' ').trim().slice(0, 120);
+              }
+
+              var defaults = {
+                backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none', boxShadow: 'none',
+                transform: 'none', backdropFilter: 'none', filter: 'none', opacity: '1', zIndex: 'auto',
+                borderRadius: '0px', position: 'static', overflow: 'visible', textShadow: 'none'
+              };
+              var props = ['color', 'backgroundColor', 'backgroundImage', 'fontFamily', 'fontSize', 'fontWeight',
+                           'opacity', 'display', 'position', 'zIndex', 'borderRadius', 'boxShadow', 'textShadow',
+                           'backdropFilter', 'filter', 'transform', 'overflow'];
+
+              var focusedEl = document.activeElement;
+              var all = document.querySelectorAll('body *');
+              var elements = [];
+              var total = all.length;
+
+              for (var i = 0; i < all.length && elements.length < MAX; i++) {
+                var el = all[i];
+                if (SKIP[el.tagName.toUpperCase()]) continue;
+                var r = el.getBoundingClientRect();
+                if (r.width < 1 || r.height < 1) continue;
+                if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
+                var cs = window.getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
+
+                var st = {};
+                for (var p = 0; p < props.length; p++) {
+                  var k = props[p];
+                  var v = cs[k];
+                  if (v === undefined || v === '' || v === defaults[k]) continue;
+                  st[k] = v.length > 160 ? v.slice(0, 160) + '...' : v;
+                }
+                var item = {
+                  n: elements.length,
+                  tag: el.tagName.toLowerCase(),
+                  id: el.id || undefined,
+                  cls: cls(el) || undefined,
+                  sel: path(el),
+                  rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
+                  text: own(el) || undefined,
+                  focused: (el === focusedEl || /(^|\s)(focused|zylon-focus)(\s|$)/.test(cls(el))) || undefined,
+                  style: st
+                };
+                var ar = el.getAttribute('aria-label'); if (ar) item.aria = ar.slice(0, 80);
+                var rl = el.getAttribute('role'); if (rl) item.role = rl;
+                var src = el.getAttribute('src'); if (src) item.src = src.slice(0, 140);
+                var tb = el.getAttribute('tabindex'); if (tb !== null) item.tabindex = tb;
+                elements.push(item);
+              }
+
+              var videos = [];
+              var vids = document.querySelectorAll('video');
+              for (var j = 0; j < vids.length; j++) {
+                var vd = vids[j];
+                videos.push({
+                  src: (vd.currentSrc || vd.src || '').slice(0, 140),
+                  paused: vd.paused, time: vd.currentTime, duration: vd.duration,
+                  w: vd.videoWidth, h: vd.videoHeight
+                });
+              }
+
+              var cfg = null;
+              try { cfg = JSON.parse(window.localStorage['ytaf-configuration']); } catch (e) {}
+
+              var out = {
+                capturedAt: new Date().toISOString(),
+                url: location.href,
+                title: document.title,
+                userAgent: navigator.userAgent,
+                viewport: { w: vw, h: vh, dpr: window.devicePixelRatio },
+                focusedPath: focusedEl ? path(focusedEl) : null,
+                bodyClass: document.body ? document.body.className : null,
+                totalDomElements: total,
+                visibleElementsCaptured: elements.length,
+                videos: videos,
+                tizentubeConfig: cfg,
+                elements: elements
+              };
+
+              var html = '';
+              try {
+                var c = document.documentElement.cloneNode(true);
+                var rm = c.querySelectorAll('script,link,noscript');
+                for (var a = 0; a < rm.length; a++) rm[a].parentNode.removeChild(rm[a]);
+                var sty = c.querySelectorAll('style');
+                for (var b = 0; b < sty.length; b++) {
+                  var tx = sty[b].textContent || '';
+                  if (tx.length > 30000) sty[b].textContent = '/* trimmed ' + tx.length + ' chars */';
+                }
+                html = '<!DOCTYPE html>\n' + c.outerHTML;
+                if (html.length > 4000000) html = html.slice(0, 4000000) + '\n<!-- truncated -->';
+              } catch (e) {
+                html = '<!-- html snapshot failed: ' + e + ' -->';
+              }
+
+              send(out, html);
+            } catch (err) {
+              send({ error: String(err), stack: err && err.stack }, '');
+            }
+          })();
+          EOF_CAP
+
+      - name: Add userscript and icons
         run: |
-          node build-service.js set-cobalt-proxy
+          set -e
+          P=android-app/app/src/main
+          cp "$TT_ROOT/dist/userScript.js" $P/assets/userScript.js
+          command -v convert >/dev/null 2>&1 || (sudo apt-get update -y && sudo apt-get install -y imagemagick)
+          if [ -f "$TT_ROOT/standalone/icon.png" ]; then
+            convert "$TT_ROOT/standalone/icon.png" -resize 192x192 $P/res/mipmap-xxxhdpi/ic_launcher.png
+          else
+            convert -size 192x192 xc:'#cc0000' -gravity center -fill white -pointsize 90 -annotate 0 'TT' $P/res/mipmap-xxxhdpi/ic_launcher.png
+          fi
+          if [ -f "$TT_ROOT/standalone/icon_16b9.png" ]; then
+            convert "$TT_ROOT/standalone/icon_16b9.png" -resize 320x180! $P/res/drawable-xhdpi/banner.png
+          else
+            convert -size 320x180 xc:'#cc0000' -gravity center -fill white -pointsize 60 -annotate 0 'TizenTube' $P/res/drawable-xhdpi/banner.png
+          fi
+          ls -lh $P/assets $P/res/mipmap-xxxhdpi $P/res/drawable-xhdpi
 
-      - name: Build TizenTube Cobalt with http://tizentube:8101 as the proxy server
-        working-directory: standalone
+      - name: Prepare signing key
         run: |
-          tizenjs build . -t wgt -o release/TizenTubeCobaltTizenTubeProxyAddress.wgt --author "${GITHUB_WORKSPACE}/TizenTube-author.p12" --authorPwd '${{ secrets.TIZEN_AUTHOR_KEY_PW }}' -p public --ignore node_modules,/.*\.wgt$/,/userwidget/,/release/
+          echo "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" | base64 -d > "$RUNNER_TEMP/tizentube.p12"
+          echo "KS_FILE=$RUNNER_TEMP/tizentube.p12" >> "$GITHUB_ENV"
+          echo "KS_PASS=tizentube" >> "$GITHUB_ENV"
+          echo "KS_ALIAS=tizentube" >> "$GITHUB_ENV"
 
-      - name: Remove Cobalt flags from config.xml for Old Tizen build
-        working-directory: standalone/service
+      - name: Build release APK
         run: |
-          node build-service.js remove-cobalt-flags
+          gradle -p android-app assembleRelease --no-daemon --stacktrace \
+            -PverName="$APP_VER" \
+            -PverCode="${{ github.run_number }}" \
+            -PcapEnabled="$CAP_ENABLED" \
+            -PuaKey="$UA_KEY"
 
-      - name: Build TizenTube For Old Tizen (without Cobalt)
-        working-directory: standalone
+      - name: Collect APK
         run: |
-          tizenjs build . -t wgt -o release/TizenTubeOld.wgt --author "${GITHUB_WORKSPACE}/TizenTube-author.p12" --authorPwd '${{ secrets.TIZEN_AUTHOR_KEY_PW }}' -p public --ignore node_modules,/.*\.wgt$/,/userwidget/,/release/
+          mkdir -p out
+          APK=android-app/app/build/outputs/apk/release/app-release.apk
+          test -f "$APK"
+          cp "$APK" "out/TizenTube-Android-v${APP_VER}-b${{ github.run_number }}.apk"
+          ls -lh out
 
-      - name: Upload TizenTube package artifact for Old Tizen
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-            name: app-${{ github.sha }}
-            path: standalone/release/*
-      
-      - name: Release TizenTube Build Results
-        uses: softprops/action-gh-release@v1
-        with:
-          tag_name: ${{ env.RELEASE_VERSION }}
-          target_commitish: ${{ github.sha }}
-          files: |
-            standalone/release/*
+          name: TizenTube-Android-APK
+          path: out/*.apk
+          if-no-files-found: error
+          retention-days: 30
