@@ -391,7 +391,9 @@ jobs:
           import android.view.WindowManager;
           import android.webkit.ConsoleMessage;
           import android.webkit.CookieManager;
+          import android.webkit.GeolocationPermissions;
           import android.webkit.JavascriptInterface;
+          import android.webkit.PermissionRequest;
           import android.webkit.RenderProcessGoneDetail;
           import android.webkit.WebChromeClient;
           import android.webkit.WebResourceError;
@@ -407,13 +409,20 @@ jobs:
           import androidx.webkit.WebViewCompat;
           import androidx.webkit.WebViewFeature;
 
+          import java.io.ByteArrayInputStream;
           import java.io.ByteArrayOutputStream;
           import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
           import java.nio.charset.StandardCharsets;
           import java.util.Arrays;
           import java.util.HashMap;
           import java.util.HashSet;
+          import java.util.List;
+          import java.util.Locale;
           import java.util.Map;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
 
           public class MainActivity extends Activity {
 
@@ -421,7 +430,7 @@ jobs:
               private static final String START_URL = "https://www.youtube.com/tv";
 
               // Any request whose URL contains this is answered with assets/wordmark.png instead (see shouldInterceptRequest)
-              private static final String WORDMARK_MATCH = "/wordmark/fullcolor_white_57_2x_v2.png";
+              private static final String WORDMARK_MATCH = "/wordmark/fullcolor_white_42_v3_2x.png";
 
               // ---- User-Agent presets (chosen at build time: UA_KEY) ----
               private static final String UA_TV =
@@ -464,7 +473,7 @@ jobs:
               private boolean splashDone = false;
 
               private String bootJs;
-              private boolean docStartInjected = false;
+              private volatile boolean docStartInjected = false;
               private boolean offlineShown = false;
 
               private boolean backLongHandled = false;
@@ -604,6 +613,12 @@ jobs:
                   s.setCacheMode(WebSettings.LOAD_DEFAULT);
                   s.setUserAgentString(pickUserAgent());
 
+                  // privacy: the page gets no location / file / content access, and no "X-Requested-With: <package>" header
+                  s.setGeolocationEnabled(false);
+                  s.setAllowFileAccess(false);
+                  s.setAllowContentAccess(false);
+                  stripRequestedWithHeader(s);
+
                   CookieManager cm = CookieManager.getInstance();
                   cm.setAcceptCookie(true);
                   cm.setAcceptThirdPartyCookies(web, true);
@@ -622,6 +637,17 @@ jobs:
                       public boolean onConsoleMessage(ConsoleMessage m) {
                           Log.d("TTWeb", m.message() + " [" + m.sourceId() + ":" + m.lineNumber() + "]");
                           return true;
+                      }
+
+                      // camera / microphone / location / DRM-id style requests are always refused
+                      @Override
+                      public void onPermissionRequest(PermissionRequest request) {
+                          request.deny();
+                      }
+
+                      @Override
+                      public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
+                          callback.invoke(origin, false, false);
                       }
 
                       // Plain black instead of the grey WebView video poster.
@@ -645,11 +671,20 @@ jobs:
                   }
 
                   web.setWebViewClient(new WebViewClient() {
-                      // Network-level replacement: whoever asks for the old 96px wordmark (CSS, <img>, anything)
+                      // Network-level replacement: whoever asks for the old 42px (v3_2x) wordmark (CSS, <img>, anything)
                       // gets the bundled Premium wordmark instead. Works no matter how YouTube references it.
                       @Override
                       public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
                           try {
+                              // Old WebViews without document-start scripts: write the boot script into the page HTML itself,
+                              // so ad blocking + privacy shims still run BEFORE YouTube's own scripts.
+                              if (!docStartInjected && r.isForMainFrame() && "GET".equalsIgnoreCase(r.getMethod())) {
+                                  String host = r.getUrl().getHost();
+                                  if (host != null && host.endsWith("youtube.com")) {
+                                      WebResourceResponse doc = injectIntoDocument(r);
+                                      if (doc != null) return doc;
+                                  }
+                              }
                               String u = r.getUrl().toString();
                               if (u.contains(WORDMARK_MATCH)) {
                                   InputStream in = getAssets().open("wordmark.png");
@@ -709,6 +744,83 @@ jobs:
                   });
               }
 
+              /**
+               * Fetches the YouTube TV page itself and returns it with the boot script inserted right after <head>.
+               * Returns null (WebView loads the page normally) on anything unexpected: redirect, non-HTML, odd charset, error.
+               */
+              private WebResourceResponse injectIntoDocument(WebResourceRequest r) {
+                  HttpURLConnection c = null;
+                  try {
+                      String url = r.getUrl().toString();
+                      c = (HttpURLConnection) new URL(url).openConnection();
+                      c.setInstanceFollowRedirects(false);
+                      c.setConnectTimeout(8000);
+                      c.setReadTimeout(20000);
+                      Map<String, String> hdr = r.getRequestHeaders();
+                      if (hdr != null) {
+                          for (Map.Entry<String, String> e : hdr.entrySet()) {
+                              String k = e.getKey();
+                              if (k == null || k.equalsIgnoreCase("X-Requested-With")
+                                      || k.equalsIgnoreCase("Accept-Encoding")) continue;
+                              c.setRequestProperty(k, e.getValue());
+                          }
+                      }
+                      String ck = CookieManager.getInstance().getCookie(url);
+                      if (ck != null) c.setRequestProperty("Cookie", ck);
+
+                      if (c.getResponseCode() != 200) return null;
+                      String ct = c.getContentType();
+                      if (ct == null) return null;
+                      String lct = ct.toLowerCase(Locale.US);
+                      if (!lct.contains("text/html")) return null;
+                      if (lct.contains("charset=") && !lct.contains("utf-8")) return null;
+
+                      for (Map.Entry<String, List<String>> e : c.getHeaderFields().entrySet()) {
+                          if (e.getKey() != null && e.getKey().equalsIgnoreCase("Set-Cookie") && e.getValue() != null) {
+                              for (String sc : e.getValue()) CookieManager.getInstance().setCookie(url, sc);
+                          }
+                      }
+
+                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                      try (InputStream in = c.getInputStream()) {
+                          byte[] buf = new byte[16384];
+                          int n;
+                          while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                      }
+                      String html = new String(bo.toByteArray(), StandardCharsets.UTF_8);
+                      String tag = "<script>" + bootJs.replace("</script", "<\\/script") + "</script>";
+
+                      int at = 0;
+                      Matcher m = Pattern.compile("<head(\\s[^>]*)?>|<html(\\s[^>]*)?>", Pattern.CASE_INSENSITIVE).matcher(html);
+                      if (m.find()) at = m.end();
+                      String out = html.substring(0, at) + tag + html.substring(at);
+
+                      // no Content-Security-Policy header is passed on, so the inline script is allowed
+                      WebResourceResponse resp = new WebResourceResponse(
+                              "text/html", "utf-8", new ByteArrayInputStream(out.getBytes(StandardCharsets.UTF_8)));
+                      resp.setStatusCodeAndReasonPhrase(200, "OK");
+                      return resp;
+                  } catch (Throwable t) {
+                      Log.w(TAG, "document injection failed, loading normally", t);
+                      return null;
+                  } finally {
+                      if (c != null) c.disconnect();
+                  }
+              }
+
+              /** Stops WebView from sending "X-Requested-With: youtube.ayush8481" to every site (WebView 111+). */
+              private void stripRequestedWithHeader(WebSettings s) {
+                  try {
+                      if (WebViewFeature.isFeatureSupported("REQUESTED_WITH_HEADER_ALLOW_LIST")) {
+                          Class.forName("androidx.webkit.WebSettingsCompat")
+                                  .getMethod("setRequestedWithHeaderOriginAllowList", WebSettings.class, java.util.Set.class)
+                                  .invoke(null, s, new HashSet<String>());
+                      }
+                  } catch (Throwable t) {
+                      Log.w(TAG, "requested-with header removal unavailable", t);
+                  }
+              }
+
               private static boolean isNetworkError(int code) {
                   return code == WebViewClient.ERROR_HOST_LOOKUP
                           || code == WebViewClient.ERROR_CONNECT
@@ -736,7 +848,10 @@ jobs:
                   String bundle = readAsset("userScript.js");
                   String fix = readAsset("fix.js");
                   String css = jsString(readAsset("custom.css"));
+                  String privacy = readAsset("privacy.js");
                   return "(function(){if(window.__ttBoot)return;window.__ttBoot=1;"
+                          // device-info shims run first, before any YouTube script
+                          + "try{\n" + privacy + "\n}catch(e){}"
                           + "function addCss(){try{if(document.getElementById('tt-custom-css'))return;"
                           + "var s=document.createElement('style');s.id='tt-custom-css';s.textContent=" + css + ";"
                           + "(document.head||document.documentElement).appendChild(s);}catch(e){}}"
@@ -951,6 +1066,52 @@ jobs:
           })();
           EOF_FIX
 
+          cat > $P/app/src/main/assets/privacy.js <<'EOF_PRIV'
+          /* Runs FIRST, at document start, before any YouTube script.
+             The page should see a plain TV browser, not this device.
+             Deliberately NOT touched (needed for the quality options): screen size, devicePixelRatio,
+             MediaSource / MediaCapabilities / canPlayType, and the network connection info. */
+          (function () {
+            function def(o, k, v) {
+              try { Object.defineProperty(o, k, { get: function () { return v; }, configurable: true }); } catch (e) {}
+            }
+            var N = Object.getPrototypeOf(navigator);
+
+            // Client hints / device model: a Tizen 6.5 (Chromium 85) browser has none of these
+            def(N, 'userAgentData', undefined);
+            def(N, 'platform', 'Linux armv7l');
+            def(N, 'hardwareConcurrency', 4);
+            def(N, 'deviceMemory', undefined);
+            def(N, 'maxTouchPoints', 0);
+
+            // Hardware / sensor style APIs
+            ['getBattery', 'bluetooth', 'usb', 'hid', 'serial', 'gpu', 'xr', 'getGamepads'].forEach(function (k) {
+              def(N, k, undefined);
+            });
+
+            // Connected camera / mic / speaker list
+            try {
+              if (navigator.mediaDevices) {
+                navigator.mediaDevices.enumerateDevices = function () { return Promise.resolve([]); };
+              }
+            } catch (e) {}
+
+            // GPU vendor / model strings (WEBGL_debug_renderer_info)
+            ['WebGLRenderingContext', 'WebGL2RenderingContext'].forEach(function (n) {
+              try {
+                var C = window[n];
+                if (!C || !C.prototype) return;
+                var g = C.prototype.getParameter;
+                C.prototype.getParameter = function (p) {
+                  if (p === 37445) return 'Generic';
+                  if (p === 37446) return 'Generic GPU';
+                  return g.apply(this, arguments);
+                };
+              } catch (e) {}
+            });
+          })();
+          EOF_PRIV
+
           cat > $P/app/src/main/assets/custom.css <<'EOF_CSS'
           /* ===== TizenTube Android - custom UI tweaks (edit freely) ===== */
 
@@ -1018,7 +1179,7 @@ jobs:
           fi
           (command -v ffprobe >/dev/null 2>&1 && ffprobe -v error -show_entries format=duration:stream=codec_name,width,height -of default=nw=1 "$V") || true
 
-      - name: Download replacement wordmark (served by the app instead of fullcolor_white_96px.png)
+      - name: Download replacement wordmark (served by the app instead of fullcolor_white_42_v3_2x.png)
         run: |
           set -e
           W=android-app/app/src/main/assets/wordmark.png
