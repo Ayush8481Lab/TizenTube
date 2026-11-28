@@ -59,6 +59,44 @@ jobs:
         with:
           node-version: 20
 
+      - name: Patch TizenTube source (settings, defaults, branding)
+        run: |
+          python3 - <<'PY'
+          import os, sys
+
+          root = os.path.join(os.environ['TT_ROOT'], 'mods')
+
+          def patch(rel, pairs):
+              p = os.path.join(root, rel)
+              s = open(p, encoding='utf-8').read()
+              for a, b in pairs:
+                  if a not in s:
+                      print('::error::pattern not found in %s: %r' % (rel, a))
+                      sys.exit(1)
+                  s = s.replace(a, b)
+              open(p, 'w', encoding='utf-8').write(s)
+              print('patched', rel)
+
+          # 1) Remove the "TizenTube settings" entry from YouTube's own settings page
+          patch('ui/customYTSettings.js', [
+              ('settingsObject.items.unshift(tizenTubeCategory);',
+               '/* TizenTube entry intentionally removed from YouTube settings */'),
+          ])
+
+          # 2) Player settings: "with TizenTube" -> "Ayush@8481"
+          patch('resolveCommand.js', [
+              ("t('player.withTizenTube')", "'Ayush@8481'"),
+          ])
+
+          # 3) Defaults
+          patch('config.js', [
+              ("sponsorBlockManualSkips: ['intro', 'outro', 'filler'],", "sponsorBlockManualSkips: [],"),
+              ("  enableWhoIsWatchingMenu: false,", "  enableWhoIsWatchingMenu: true,"),
+              ("showWelcomeToast: true,", "showWelcomeToast: false,"),
+              ("enableHideEndScreenCards: false,", "enableHideEndScreenCards: true,"),
+          ])
+          PY
+
       - name: Build TizenTube userscript (mods -> dist/userScript.js)
         run: |
           cd "$TT_ROOT/mods"
@@ -312,6 +350,29 @@ jobs:
               private static final String UA_PLAYSTATION =
                       "Mozilla/5.0 (PlayStation; PlayStation 5/2.26) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.0 Safari/605.1.15";
 
+              // One-time preference defaults, forced on first run of this build (also on existing installs).
+              // Bump the marker (tt-android-prefs-vN) to force them again.
+              private static final String PREFS_JS =
+                      "try{var K='ytaf-configuration',M='tt-android-prefs-v2';"
+                              + "if(!localStorage[M]){var c={};try{c=JSON.parse(localStorage[K])||{};}catch(e){}"
+                              + "c.showWelcomeToast=false;"
+                              + "c.enableWhoIsWatchingMenu=true;"
+                              + "c.enableSponsorBlock=true;"
+                              + "c.enableSponsorBlockIntro=true;"
+                              + "c.enableSponsorBlockOutro=true;"
+                              + "c.sponsorBlockManualSkips=[];"   // empty = intro/outro are skipped automatically
+                              + "c.enableHideEndScreenCards=true;"
+                              + "localStorage[K]=JSON.stringify(c);localStorage[M]='1';}}catch(e){}";
+
+              // Snapshot of "where am I": URL + focused element + its position.
+              // If BACK (Escape) does not change it, we are at the root (home) screen.
+              private static final String SNAP_JS =
+                      "(function(){try{var a=document.activeElement,f=document.querySelector('.zylon-focus'),"
+                              + "r=f?f.getBoundingClientRect():null;"
+                              + "return location.href+'|'+(a?a.tagName+'.'+String(a.className):'')+'|'"
+                              + "+(f?f.tagName+'.'+String(f.className)+'|'+Math.round(r.left)+','+Math.round(r.top):'');"
+                              + "}catch(e){return 'err';}})()";
+
               private final Handler ui = new Handler(Looper.getMainLooper());
 
               private FrameLayout root;
@@ -328,7 +389,7 @@ jobs:
               private boolean askedStoragePerm = false;
 
               private boolean backLongHandled = false;
-              private long lastBackPressed = 0;
+              private long lastExitHint = 0;
 
               private interface ShotCallback {
                   void done(Bitmap b);
@@ -535,14 +596,20 @@ jobs:
               /** Wraps the built TizenTube bundle so it runs once, as soon as <body> exists. */
               private String buildBootJs() {
                   String bundle = readAsset("userScript.js");
+                  String fix = readAsset("fix.js");
                   String css = jsString(readAsset("custom.css"));
                   return "(function(){if(window.__ttBoot)return;window.__ttBoot=1;"
                           + "function addCss(){try{if(document.getElementById('tt-custom-css'))return;"
                           + "var s=document.createElement('style');s.id='tt-custom-css';s.textContent=" + css + ";"
                           + "(document.head||document.documentElement).appendChild(s);}catch(e){}}"
-                          + "function run(){if(window.__ttRan)return;window.__ttRan=1;addCss();setInterval(addCss,2000);try{\n"
+                          + "function run(){if(window.__ttRan)return;window.__ttRan=1;addCss();setInterval(addCss,2000);"
+                          + PREFS_JS
+                          + "try{\n"
                           + bundle
-                          + "\n}catch(e){try{TTAndroid.log('TizenTube init failed: '+e)}catch(_){}}}"
+                          + "\n}catch(e){try{TTAndroid.log('TizenTube init failed: '+e)}catch(_){}}"
+                          + "try{\n"
+                          + fix
+                          + "\n}catch(e){try{TTAndroid.log('fix.js failed: '+e)}catch(_){}}}"
                           + "if(document.body){run();return;}"
                           + "var mo=new MutationObserver(function(){if(document.body){mo.disconnect();run();}});"
                           + "mo.observe(document,{childList:true,subtree:true});"
@@ -616,7 +683,8 @@ jobs:
                       return true;
                   }
 
-                  // BACK: short press = Escape (YouTube "back"), long press = exit app
+                  // BACK: short press = YouTube "back" (exits app when nothing is left to go back to),
+                  //       long press = exit app immediately
                   if (k == KeyEvent.KEYCODE_BACK) {
                       if (down) {
                           if (e.getRepeatCount() == 0) backLongHandled = false;
@@ -625,31 +693,42 @@ jobs:
                               finish();
                           }
                       } else if (!backLongHandled) {
-                          handleBackShort();
+                          handleBack();
                       }
                       return true;
                   }
                   return super.dispatchKeyEvent(e);
               }
 
-              private void handleBackShort() {
+              /**
+               * Sends Escape to YouTube. If that changes nothing (home page, nothing to go back to),
+               * the first time we show a hint and a second BACK within 2.5s closes the app.
+               */
+              private void handleBack() {
                   if (offlineShown) {
                       finish();
                       return;
                   }
-                  sendKey(27, "Escape");
+                  web.evaluateJavascript(SNAP_JS, before -> {
+                      sendKey(27, "Escape");
+                      ui.postDelayed(() -> web.evaluateJavascript(SNAP_JS, after -> {
+                          if (before != null && before.equals(after)) {
+                              long now = System.currentTimeMillis();
+                              if (now - lastExitHint < 2500) {
+                                  finish();
+                              } else {
+                                  lastExitHint = now;
+                                  Toast.makeText(MainActivity.this, "Press back again to exit", Toast.LENGTH_SHORT).show();
+                              }
+                          }
+                      }), 450);
+                  });
               }
 
               @Override
               public void onBackPressed() {
-                  // Touch / gesture back: Escape, double back within 0.6s exits
-                  long now = System.currentTimeMillis();
-                  if (offlineShown || now - lastBackPressed < 600) {
-                      finish();
-                      return;
-                  }
-                  lastBackPressed = now;
-                  sendKey(27, "Escape");
+                  // Touch / gesture back
+                  handleBack();
               }
 
               // ------------------------------------------------------------------ CAP (UI capture)
@@ -837,6 +916,69 @@ jobs:
           }
           EOF_JAVA
 
+          cat > $P/app/src/main/assets/fix.js <<'EOF_FIX'
+          /* Runs after the TizenTube bundle.
+             1) Hides the <video> from the moment a new video starts loading until its first new frame is
+                presented, so the previous video's last frame never flashes when switching videos.
+             2) Mirrors the player state onto <html> as class "tt-paused" (used by custom.css to swap
+                the "now playing" equalizer between animated and static). */
+          (function () {
+            var root = document.documentElement;
+
+            function show(v) { v.style.removeProperty('opacity'); }
+            function hide(v) { v.style.setProperty('opacity', '0', 'important'); }
+
+            function reveal(v) {
+              var done = false;
+              function go() { if (done) return; done = true; show(v); }
+              try {
+                if (typeof v.requestVideoFrameCallback === 'function') {
+                  v.requestVideoFrameCallback(go);
+                  setTimeout(go, 500);
+                  return;
+                }
+              } catch (e) {}
+              setTimeout(go, 150);
+            }
+
+            function state(v) {
+              if (v.paused || v.ended) root.classList.add('tt-paused');
+              else root.classList.remove('tt-paused');
+            }
+
+            function hook(v) {
+              if (v.__ttHook) return;
+              v.__ttHook = 1;
+              var guard;
+
+              function arm() {
+                hide(v);
+                clearTimeout(guard);
+                guard = setTimeout(function () { show(v); }, 5000); // never stay hidden
+                state(v);
+              }
+              function ready() { clearTimeout(guard); reveal(v); state(v); }
+
+              v.addEventListener('loadstart', arm);
+              v.addEventListener('emptied', arm);
+              v.addEventListener('loadeddata', ready);
+              v.addEventListener('playing', ready);
+              v.addEventListener('seeked', ready);
+              v.addEventListener('play', function () { state(v); });
+              v.addEventListener('pause', function () { state(v); });
+              v.addEventListener('ended', function () { state(v); });
+              state(v);
+            }
+
+            function scan() {
+              var vs = document.getElementsByTagName('video');
+              for (var i = 0; i < vs.length; i++) hook(vs[i]);
+            }
+            scan();
+            setInterval(scan, 400);
+          })();
+          EOF_FIX
+
           cat > $P/app/src/main/assets/cap.js <<'EOF_CAP'
           (function () {
             function send(obj, html) {
@@ -989,6 +1131,11 @@ jobs:
           cat > $P/app/src/main/assets/custom.css <<'EOF_CSS'
           /* ===== TizenTube Android - custom UI tweaks (edit freely) ===== */
 
+          /* 0) Black behind the video so nothing grey/old shows while a new video loads */
+          video {
+            background-color: #000 !important;
+          }
+
           /* 1) Seek bar: preloaded/buffered part -> light white (was dark grey) */
           ytlr-progress-bar .tkZjRe,
           ytlr-progress-bar .dySudf > div:first-child {
@@ -1005,13 +1152,18 @@ jobs:
             backdrop-filter: blur(6px);
           }
 
-          /* 3) "Now playing" card: remove black cover + use YouTube's equalizer image */
+          /* 3) "Now playing" card: remove black cover + equalizer
+                playing -> animated equalizer.webp, paused/ended -> static equalizer-0.png
+                (html.tt-paused is toggled by fix.js from the <video> state) */
           ytlr-thumbnail-overlay-now-playing-renderer {
             background: transparent !important;
             background-color: transparent !important;
           }
           ytlr-thumbnail-overlay-now-playing-renderer ytlr-equalizer {
             background: url("https://www.gstatic.com/ytlr/img/equalizer.webp") center / contain no-repeat !important;
+          }
+          html.tt-paused ytlr-thumbnail-overlay-now-playing-renderer ytlr-equalizer {
+            background-image: url("https://www.gstatic.com/ytlr/img/equalizer-0.png") !important;
           }
           ytlr-thumbnail-overlay-now-playing-renderer ytlr-equalizer > * {
             display: none !important;
