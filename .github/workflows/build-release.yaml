@@ -843,13 +843,45 @@ jobs:
                   web.loadDataWithBaseURL("https://offline.local/", html, "text/html", "utf-8", null);
               }
 
+              /**
+               * Biggest picture size the screen/panel can output, landscape (long side, short side).
+               * The WebView only reports CSS pixels (a 1080p Fire TV = 1280x720 css, a 4K TV running its UI at 1080p
+               * = 1920x1080 css), and YouTube TV uses that to decide which qualities to list. So the real panel size
+               * is read here (current mode + every mode the display supports) and handed to the page (privacy.js).
+               */
+              @SuppressWarnings("deprecation")
+              private int[] physicalSize() {
+                  int w = 0, h = 0;
+                  try {
+                      android.view.Display d = getWindowManager().getDefaultDisplay();
+                      android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+                      d.getRealMetrics(dm);
+                      w = Math.max(dm.widthPixels, dm.heightPixels);
+                      h = Math.min(dm.widthPixels, dm.heightPixels);
+                      if (Build.VERSION.SDK_INT >= 23) {
+                          for (android.view.Display.Mode m : d.getSupportedModes()) {
+                              int mw = Math.max(m.getPhysicalWidth(), m.getPhysicalHeight());
+                              int mh = Math.min(m.getPhysicalWidth(), m.getPhysicalHeight());
+                              if ((long) mw * mh > (long) w * h) { w = mw; h = mh; }
+                          }
+                      }
+                  } catch (Throwable t) {
+                      Log.w(TAG, "physical size unavailable", t);
+                  }
+                  Log.i(TAG, "panel size " + w + "x" + h);
+                  return new int[]{w, h};
+              }
+
               /** Wraps the built TizenTube bundle so it runs once, as soon as <body> exists. */
               private String buildBootJs() {
                   String bundle = readAsset("userScript.js");
                   String fix = readAsset("fix.js");
                   String css = jsString(readAsset("custom.css"));
                   String privacy = readAsset("privacy.js");
+                  int[] phys = physicalSize();
                   return "(function(){if(window.__ttBoot)return;window.__ttBoot=1;"
+                          // real panel size, read by privacy.js
+                          + "window.__ttPhys=[" + phys[0] + "," + phys[1] + "];"
                           // device-info shims run first, before any YouTube script
                           + "try{\n" + privacy + "\n}catch(e){}"
                           + "function addCss(){try{if(document.getElementById('tt-custom-css'))return;"
@@ -1069,8 +1101,9 @@ jobs:
           cat > $P/app/src/main/assets/privacy.js <<'EOF_PRIV'
           /* Runs FIRST, at document start, before any YouTube script.
              The page should see a plain TV browser, not this device.
-             Deliberately NOT touched (needed for the quality options): screen size, devicePixelRatio,
-             MediaSource / MediaCapabilities / canPlayType, and the network connection info. */
+             Deliberately NOT touched: devicePixelRatio, innerWidth/innerHeight (the TV layout depends on them)
+             and the network connection info. Screen size and the media-support checks ARE handled
+             in the "resolution unlock" block at the bottom. */
           (function () {
             function def(o, k, v) {
               try { Object.defineProperty(o, k, { get: function () { return v; }, configurable: true }); } catch (e) {}
@@ -1109,6 +1142,116 @@ jobs:
                 };
               } catch (e) {}
             });
+          })();
+
+          /* ===== Resolution unlock =====
+             Problem: YouTube TV only lists the qualities it believes the device can show. In the WebView it sees
+             CSS pixels (1080p Fire TV = 1280x720, 4K TV with a 1080p UI = 1920x1080) and its size-tagged
+             decoder probes (width=/height=/framerate= in the MIME type or MediaCapabilities config) are not
+             understood by Chrome. Result: 720p max on 1080p devices, 1440p max on 4K devices, while "Auto" still
+             plays higher.
+             Fix: (1) screen.* reports the real panel size (from Java: window.__ttPhys),
+                  (2) a size-tagged probe is retried without its size tags, but only when the size fits the
+                      panel - the codec itself is still checked by the real decoder, so nothing the device
+                      cannot decode is ever claimed. */
+          (function () {
+            var P = window.__ttPhys || [0, 0];
+            var PW = Math.max(P[0] | 0, P[1] | 0), PH = Math.min(P[0] | 0, P[1] | 0);
+
+            function def(o, k, v) {
+              try { Object.defineProperty(o, k, { get: function () { return v; }, configurable: true }); } catch (e) {}
+            }
+
+            // 1) screen size = real panel size (never smaller than what the WebView already reports)
+            try {
+              if (PW > 0 && PH > 0) {
+                var S = Object.getPrototypeOf(screen);
+                var sw = Math.max(screen.width, screen.height, PW);
+                var sh = Math.max(Math.min(screen.width, screen.height), PH);
+                def(S, 'width', sw);
+                def(S, 'height', sh);
+                def(S, 'availWidth', sw);
+                def(S, 'availHeight', sh);
+              }
+            } catch (e) {}
+
+            // does a video of this size fit the panel? (2% slack; unknown panel size = allow)
+            function fits(w, h) {
+              if (!PW || !PH) return true;
+              var a = Math.max(w, h), b = Math.min(w, h);
+              return a <= PW * 1.02 && b <= PH * 1.02;
+            }
+            function dims(t) {
+              var w = /width\s*=\s*"?(\d+)/i.exec(t), h = /height\s*=\s*"?(\d+)/i.exec(t);
+              return [w ? +w[1] : 0, h ? +h[1] : 0];
+            }
+            function strip(t) {
+              return String(t).replace(/;\s*(width|height|framerate|bitrate)\s*=\s*"?[\d.]+"?/ig, '');
+            }
+
+            // 2) MediaSource.isTypeSupported
+            try {
+              if (window.MediaSource && MediaSource.isTypeSupported) {
+                var ots = MediaSource.isTypeSupported.bind(MediaSource);
+                MediaSource.isTypeSupported = function (t) {
+                  try {
+                    if (ots(t)) return true;
+                    var d = dims(t);
+                    if ((d[0] || d[1]) && fits(d[0], d[1])) return !!ots(strip(t));
+                  } catch (e) {}
+                  return false;
+                };
+              }
+            } catch (e) {}
+
+            // 3) <video>.canPlayType
+            try {
+              var ocp = HTMLMediaElement.prototype.canPlayType;
+              HTMLMediaElement.prototype.canPlayType = function (t) {
+                var r = ocp.call(this, t);
+                if (r) return r;
+                try {
+                  var d = dims(t);
+                  if ((d[0] || d[1]) && fits(d[0], d[1])) return ocp.call(this, strip(t));
+                } catch (e) {}
+                return r;
+              };
+            } catch (e) {}
+
+            // 4) MediaCapabilities.decodingInfo: if the real answer is "no" for a size that fits the panel,
+            //    ask again with a 1080p picture of the same codec; if that works the codec is fine.
+            try {
+              var mc = navigator.mediaCapabilities;
+              if (mc && mc.decodingInfo) {
+                var odi = mc.decodingInfo.bind(mc);
+                mc.decodingInfo = function (cfg) {
+                  return odi(cfg).then(function (r) {
+                    if (r && r.supported) return r;
+                    try {
+                      var v = cfg && cfg.video;
+                      if (v && fits(v.width | 0, v.height | 0)) {
+                        var c2 = JSON.parse(JSON.stringify(cfg));
+                        c2.video.width = 1920; c2.video.height = 1080;
+                        return odi(c2).then(function (r2) {
+                          if (!r2 || !r2.supported) return r;
+                          return { supported: true, smooth: true, powerEfficient: !!r2.powerEfficient,
+                                   keySystemAccess: r2.keySystemAccess || null, configuration: cfg };
+                        }, function () { return r; });
+                      }
+                    } catch (e) {}
+                    return r;
+                  });
+                };
+              }
+            } catch (e) {}
+
+            // debug: adb logcat -s TizenTube
+            setTimeout(function () {
+              try {
+                TTAndroid.log('res-unlock panel=' + PW + 'x' + PH + ' screen=' + screen.width + 'x' + screen.height
+                  + ' inner=' + innerWidth + 'x' + innerHeight + ' dpr=' + devicePixelRatio);
+              } catch (e) {}
+            }, 4000);
           })();
           EOF_PRIV
 
