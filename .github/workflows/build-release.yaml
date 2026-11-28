@@ -16,10 +16,6 @@ on:
           - amazon
           - safari
           - playstation
-      cap_button:
-        description: "Include the CAP (UI capture) button"
-        type: boolean
-        default: true
   push:
     branches: [main, master]
 
@@ -36,7 +32,6 @@ jobs:
     timeout-minutes: 40
     env:
       UA_KEY: ${{ inputs.user_agent || 'tv' }}
-      CAP_ENABLED: ${{ format('{0}', inputs.cap_button) == 'false' && 'false' || 'true' }}
 
     steps:
       - name: Checkout
@@ -263,7 +258,6 @@ jobs:
               id 'com.android.application'
           }
 
-          def capEnabled = (project.findProperty('capEnabled') ?: 'true').toString()
           def uaKey      = (project.findProperty('uaKey') ?: 'tv').toString()
           def verName    = (project.findProperty('verName') ?: '1.0.0').toString()
           def verCode    = (project.findProperty('verCode') ?: '1').toString().toInteger()
@@ -279,7 +273,6 @@ jobs:
                   targetSdk 34
                   versionCode verCode
                   versionName verName
-                  buildConfigField 'boolean', 'CAP_ENABLED', capEnabled
                   buildConfigField 'String', 'UA_KEY', '"' + uaKey + '"'
               }
 
@@ -326,9 +319,6 @@ jobs:
 
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-              <uses-permission
-                  android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-                  android:maxSdkVersion="28" />
 
               <uses-feature android:name="android.software.leanback" android:required="false" />
               <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -385,26 +375,17 @@ jobs:
           cat > $P/app/src/main/java/com/local/tizentube/MainActivity.java <<'EOF_JAVA'
           package com.local.tizentube;
 
-          import android.Manifest;
           import android.app.Activity;
-          import android.content.ContentValues;
-          import android.content.pm.PackageManager;
           import android.graphics.Bitmap;
-          import android.graphics.Canvas;
           import android.graphics.Color;
-          import android.graphics.Typeface;
-          import android.graphics.drawable.GradientDrawable;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
-          import android.os.Environment;
           import android.os.Handler;
           import android.os.Looper;
-          import android.provider.MediaStore;
           import android.util.Log;
           import android.view.Gravity;
           import android.view.KeyEvent;
-          import android.view.PixelCopy;
           import android.view.View;
           import android.view.ViewGroup;
           import android.view.WindowManager;
@@ -415,11 +396,11 @@ jobs:
           import android.webkit.WebChromeClient;
           import android.webkit.WebResourceError;
           import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import android.widget.FrameLayout;
-          import android.widget.TextView;
           import android.widget.Toast;
           import android.widget.VideoView;
 
@@ -427,21 +408,20 @@ jobs:
           import androidx.webkit.WebViewFeature;
 
           import java.io.ByteArrayOutputStream;
-          import java.io.File;
-          import java.io.FileOutputStream;
           import java.io.InputStream;
-          import java.io.OutputStream;
           import java.nio.charset.StandardCharsets;
-          import java.text.SimpleDateFormat;
           import java.util.Arrays;
-          import java.util.Date;
+          import java.util.HashMap;
           import java.util.HashSet;
-          import java.util.Locale;
+          import java.util.Map;
 
           public class MainActivity extends Activity {
 
               private static final String TAG = "TizenTube";
               private static final String START_URL = "https://www.youtube.com/tv";
+
+              // Any request whose URL contains this is answered with assets/wordmark.png instead (see shouldInterceptRequest)
+              private static final String WORDMARK_MATCH = "/wordmark/fullcolor_white_96px.png";
 
               // ---- User-Agent presets (chosen at build time: UA_KEY) ----
               private static final String UA_TV =
@@ -478,27 +458,17 @@ jobs:
 
               private FrameLayout root;
               private WebView web;
-              private TextView capBtn;
 
               // native splash video (res/raw/splash.mp4, ~3.8 s) shown on top of the WebView
               private VideoView splash;
               private boolean splashDone = false;
 
               private String bootJs;
-              private String capJs;
               private boolean docStartInjected = false;
               private boolean offlineShown = false;
 
-              private volatile Bitmap pendingShot;
-              private volatile boolean capBusy = false;
-              private boolean askedStoragePerm = false;
-
               private boolean backLongHandled = false;
               private long lastExitHint = 0;
-
-              private interface ShotCallback {
-                  void done(Bitmap b);
-              }
 
               // ------------------------------------------------------------------ lifecycle
 
@@ -517,13 +487,8 @@ jobs:
                   setContentView(root);
 
                   bootJs = buildBootJs();
-                  capJs = readAsset("cap.js");
 
                   setupWebView();
-
-                  if (BuildConfig.CAP_ENABLED) {
-                      addCapButton();
-                  }
 
                   goImmersive();
                   web.loadUrl(START_URL);
@@ -680,6 +645,28 @@ jobs:
                   }
 
                   web.setWebViewClient(new WebViewClient() {
+                      // Network-level replacement: whoever asks for the old 96px wordmark (CSS, <img>, anything)
+                      // gets the bundled Premium wordmark instead. Works no matter how YouTube references it.
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          try {
+                              String u = r.getUrl().toString();
+                              if (u.contains(WORDMARK_MATCH)) {
+                                  InputStream in = getAssets().open("wordmark.png");
+                                  Map<String, String> h = new HashMap<>();
+                                  h.put("Access-Control-Allow-Origin", "*");
+                                  h.put("Cache-Control", "no-cache");
+                                  WebResourceResponse resp = new WebResourceResponse("image/png", null, in);
+                                  resp.setStatusCodeAndReasonPhrase(200, "OK");
+                                  resp.setResponseHeaders(h);
+                                  return resp;
+                              }
+                          } catch (Throwable t) {
+                              Log.w(TAG, "wordmark intercept failed", t);
+                          }
+                          return super.shouldInterceptRequest(v, r);
+                      }
+
                       @Override
                       public void onPageStarted(WebView v, String url, Bitmap favicon) {
                           if (url != null && url.contains("youtube.com")) {
@@ -822,12 +809,6 @@ jobs:
                   int k = e.getKeyCode();
                   boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
 
-                  // CAP shortcut for remotes: MENU or INFO
-                  if (BuildConfig.CAP_ENABLED && (k == KeyEvent.KEYCODE_MENU || k == KeyEvent.KEYCODE_INFO)) {
-                      if (down && e.getRepeatCount() == 0) startCapture();
-                      return true;
-                  }
-
                   // Remote colour buttons -> Tizen colour key codes used by TizenTube (settings, speed, ...)
                   int tizenCode = 0;
                   if (k == KeyEvent.KEYCODE_PROG_RED) tizenCode = 403;
@@ -888,175 +869,9 @@ jobs:
                   handleBack();
               }
 
-              // ------------------------------------------------------------------ CAP (UI capture)
-
-              private int dp(int v) {
-                  return Math.round(v * getResources().getDisplayMetrics().density);
-              }
-
-              private void addCapButton() {
-                  capBtn = new TextView(this);
-                  capBtn.setText("CAP");
-                  capBtn.setTextColor(Color.WHITE);
-                  capBtn.setTextSize(12f);
-                  capBtn.setTypeface(Typeface.DEFAULT_BOLD);
-                  capBtn.setGravity(Gravity.CENTER);
-                  capBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
-                  GradientDrawable bg = new GradientDrawable();
-                  bg.setColor(0x99000000);
-                  bg.setCornerRadius(dp(20));
-                  bg.setStroke(dp(1), 0x66FFFFFF);
-                  capBtn.setBackground(bg);
-                  capBtn.setAlpha(0.75f);
-                  capBtn.setFocusable(false);
-                  capBtn.setOnClickListener(v -> startCapture());
-
-                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                          Gravity.TOP | Gravity.END);
-                  lp.setMargins(0, dp(16), dp(16), 0);
-                  root.addView(capBtn, lp);
-              }
-
-              private boolean hasLegacyStoragePerm() {
-                  return Build.VERSION.SDK_INT >= 29
-                          || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
-              }
-
-              private void startCapture() {
-                  if (capBusy) return;
-
-                  if (Build.VERSION.SDK_INT >= 23 && !hasLegacyStoragePerm() && !askedStoragePerm) {
-                      askedStoragePerm = true;
-                      requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 77);
-                      toast("Allow storage, then press CAP again");
-                      return;
-                  }
-
-                  capBusy = true;
-                  pendingShot = null;
-                  if (capBtn != null) capBtn.setVisibility(View.INVISIBLE);
-                  toast("CAP: capturing...");
-
-                  // watchdog so the button never stays locked
-                  ui.postDelayed(() -> capBusy = false, 20000);
-
-                  ui.postDelayed(() -> takeShot(bmp -> {
-                      pendingShot = bmp;
-                      if (capBtn != null) capBtn.setVisibility(View.VISIBLE);
-                      web.evaluateJavascript(capJs, null);
-                  }), 250);
-              }
-
-              private void takeShot(final ShotCallback cb) {
-                  final View dv = getWindow().getDecorView();
-                  final int w = dv.getWidth();
-                  final int h = dv.getHeight();
-                  if (w <= 0 || h <= 0) {
-                      cb.done(null);
-                      return;
-                  }
-                  if (Build.VERSION.SDK_INT >= 26) {
-                      try {
-                          final Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                          PixelCopy.request(getWindow(), bmp, result -> {
-                              if (result == PixelCopy.SUCCESS) cb.done(bmp);
-                              else cb.done(fallbackShot());
-                          }, ui);
-                          return;
-                      } catch (Throwable t) {
-                          Log.w(TAG, "PixelCopy failed", t);
-                      }
-                  }
-                  cb.done(fallbackShot());
-              }
-
-              private Bitmap fallbackShot() {
-                  try {
-                      Bitmap b = Bitmap.createBitmap(Math.max(1, web.getWidth()), Math.max(1, web.getHeight()), Bitmap.Config.ARGB_8888);
-                      web.draw(new Canvas(b));
-                      return b;
-                  } catch (Throwable t) {
-                      return null;
-                  }
-              }
-
-              private String saveFile(String name, String mime, byte[] data) {
-                  try {
-                      if (Build.VERSION.SDK_INT >= 29) {
-                          ContentValues v = new ContentValues();
-                          v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-                          v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
-                          v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TizenTubeCap");
-                          Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-                          if (u == null) throw new IllegalStateException("MediaStore insert failed");
-                          try (OutputStream o = getContentResolver().openOutputStream(u)) {
-                              o.write(data);
-                          }
-                          return "Download/TizenTubeCap/" + name;
-                      } else {
-                          File dir;
-                          if (hasLegacyStoragePerm()) {
-                              dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "TizenTubeCap");
-                          } else {
-                              dir = new File(getExternalFilesDir(null), "cap");
-                          }
-                          //noinspection ResultOfMethodCallIgnored
-                          dir.mkdirs();
-                          File f = new File(dir, name);
-                          try (FileOutputStream o = new FileOutputStream(f)) {
-                              o.write(data);
-                          }
-                          return f.getAbsolutePath();
-                      }
-                  } catch (Exception e) {
-                      Log.e(TAG, "save failed: " + name, e);
-                      return null;
-                  }
-              }
-
-              private void toast(final String msg) {
-                  ui.post(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
-              }
-
-              private void finishCapture(String json, String html) {
-                  try {
-                      String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-                      String base = "cap_" + ts;
-                      String where = null;
-                      int saved = 0;
-
-                      Bitmap shot = pendingShot;
-                      if (shot != null) {
-                          ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                          shot.compress(Bitmap.CompressFormat.PNG, 100, bo);
-                          String p = saveFile(base + ".png", "image/png", bo.toByteArray());
-                          if (p != null) { saved++; where = p; }
-                      }
-                      String pj = saveFile(base + ".json", "application/json", json.getBytes(StandardCharsets.UTF_8));
-                      if (pj != null) { saved++; where = pj; }
-                      String ph = saveFile(base + ".html", "text/html", html.getBytes(StandardCharsets.UTF_8));
-                      if (ph != null) { saved++; where = ph; }
-
-                      if (saved == 0) toast("CAP failed: could not save files");
-                      else toast("CAP saved (" + saved + " files)\n" + where.substring(0, where.lastIndexOf('/') + 1) + base + ".*");
-                  } catch (Throwable t) {
-                      Log.e(TAG, "capture failed", t);
-                      toast("CAP failed: " + t.getMessage());
-                  } finally {
-                      pendingShot = null;
-                      capBusy = false;
-                  }
-              }
-
               // ------------------------------------------------------------------ JS bridge
 
               private class Bridge {
-                  @JavascriptInterface
-                  public void onCapture(final String json, final String html) {
-                      new Thread(() -> finishCapture(json, html)).start();
-                  }
-
                   @JavascriptInterface
                   public void retry() {
                       ui.post(() -> {
@@ -1136,155 +951,6 @@ jobs:
           })();
           EOF_FIX
 
-          cat > $P/app/src/main/assets/cap.js <<'EOF_CAP'
-          (function () {
-            function send(obj, html) {
-              try {
-                TTAndroid.onCapture(JSON.stringify(obj, null, 1), html || '');
-              } catch (e) {
-                try { TTAndroid.log('CAP send failed: ' + e); } catch (_) {}
-              }
-            }
-            try {
-              var MAX = 3500;
-              var SKIP = { SCRIPT: 1, STYLE: 1, META: 1, LINK: 1, HEAD: 1, NOSCRIPT: 1, TITLE: 1, BASE: 1,
-                           PATH: 1, DEFS: 1, CIRCLE: 1, RECT: 1, G: 1, USE: 1, LINEARGRADIENT: 1, STOP: 1, CLIPPATH: 1 };
-              var vw = window.innerWidth, vh = window.innerHeight;
-
-              function cls(el) {
-                var c = el.className;
-                return (typeof c === 'string' ? c : (c && c.baseVal) || '').trim();
-              }
-              function seg(el) {
-                var s = el.tagName.toLowerCase();
-                if (el.id) return s + '#' + el.id;
-                var c = cls(el).split(/\s+/).filter(Boolean).slice(0, 3);
-                if (c.length) s += '.' + c.join('.');
-                if (el.parentElement) {
-                  var i = 1, n = el;
-                  while ((n = n.previousElementSibling)) { if (n.tagName === el.tagName) i++; }
-                  s += ':nth-of-type(' + i + ')';
-                }
-                return s;
-              }
-              function path(el) {
-                var a = [], d = 0;
-                while (el && el.nodeType === 1 && el !== document.documentElement && d < 9) {
-                  a.unshift(seg(el));
-                  if (el.id) break;
-                  el = el.parentElement;
-                  d++;
-                }
-                return a.join(' > ');
-              }
-              function own(el) {
-                var t = '';
-                for (var n = el.firstChild; n; n = n.nextSibling) {
-                  if (n.nodeType === 3) t += n.nodeValue;
-                }
-                return t.replace(/\s+/g, ' ').trim().slice(0, 120);
-              }
-
-              var defaults = {
-                backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none', boxShadow: 'none',
-                transform: 'none', backdropFilter: 'none', filter: 'none', opacity: '1', zIndex: 'auto',
-                borderRadius: '0px', position: 'static', overflow: 'visible', textShadow: 'none'
-              };
-              var props = ['color', 'backgroundColor', 'backgroundImage', 'fontFamily', 'fontSize', 'fontWeight',
-                           'opacity', 'display', 'position', 'zIndex', 'borderRadius', 'boxShadow', 'textShadow',
-                           'backdropFilter', 'filter', 'transform', 'overflow'];
-
-              var focusedEl = document.activeElement;
-              var all = document.querySelectorAll('body *');
-              var elements = [];
-              var total = all.length;
-
-              for (var i = 0; i < all.length && elements.length < MAX; i++) {
-                var el = all[i];
-                if (SKIP[el.tagName.toUpperCase()]) continue;
-                var r = el.getBoundingClientRect();
-                if (r.width < 1 || r.height < 1) continue;
-                if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
-                var cs = window.getComputedStyle(el);
-                if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
-
-                var st = {};
-                for (var p = 0; p < props.length; p++) {
-                  var k = props[p];
-                  var v = cs[k];
-                  if (v === undefined || v === '' || v === defaults[k]) continue;
-                  st[k] = v.length > 160 ? v.slice(0, 160) + '...' : v;
-                }
-                var item = {
-                  n: elements.length,
-                  tag: el.tagName.toLowerCase(),
-                  id: el.id || undefined,
-                  cls: cls(el) || undefined,
-                  sel: path(el),
-                  rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
-                  text: own(el) || undefined,
-                  focused: (el === focusedEl || /(^|\s)(focused|zylon-focus)(\s|$)/.test(cls(el))) || undefined,
-                  style: st
-                };
-                var ar = el.getAttribute('aria-label'); if (ar) item.aria = ar.slice(0, 80);
-                var rl = el.getAttribute('role'); if (rl) item.role = rl;
-                var src = el.getAttribute('src'); if (src) item.src = src.slice(0, 140);
-                var tb = el.getAttribute('tabindex'); if (tb !== null) item.tabindex = tb;
-                elements.push(item);
-              }
-
-              var videos = [];
-              var vids = document.querySelectorAll('video');
-              for (var j = 0; j < vids.length; j++) {
-                var vd = vids[j];
-                videos.push({
-                  src: (vd.currentSrc || vd.src || '').slice(0, 140),
-                  paused: vd.paused, time: vd.currentTime, duration: vd.duration,
-                  w: vd.videoWidth, h: vd.videoHeight
-                });
-              }
-
-              var cfg = null;
-              try { cfg = JSON.parse(window.localStorage['ytaf-configuration']); } catch (e) {}
-
-              var out = {
-                capturedAt: new Date().toISOString(),
-                url: location.href,
-                title: document.title,
-                userAgent: navigator.userAgent,
-                viewport: { w: vw, h: vh, dpr: window.devicePixelRatio },
-                focusedPath: focusedEl ? path(focusedEl) : null,
-                bodyClass: document.body ? document.body.className : null,
-                totalDomElements: total,
-                visibleElementsCaptured: elements.length,
-                videos: videos,
-                tizentubeConfig: cfg,
-                elements: elements
-              };
-
-              var html = '';
-              try {
-                var c = document.documentElement.cloneNode(true);
-                var rm = c.querySelectorAll('script,link,noscript');
-                for (var a = 0; a < rm.length; a++) rm[a].parentNode.removeChild(rm[a]);
-                var sty = c.querySelectorAll('style');
-                for (var b = 0; b < sty.length; b++) {
-                  var tx = sty[b].textContent || '';
-                  if (tx.length > 30000) sty[b].textContent = '/* trimmed ' + tx.length + ' chars */';
-                }
-                html = '<!DOCTYPE html>\n' + c.outerHTML;
-                if (html.length > 4000000) html = html.slice(0, 4000000) + '\n<!-- truncated -->';
-              } catch (e) {
-                html = '<!-- html snapshot failed: ' + e + ' -->';
-              }
-
-              send(out, html);
-            } catch (err) {
-              send({ error: String(err), stack: err && err.stack }, '');
-            }
-          })();
-          EOF_CAP
-
           cat > $P/app/src/main/assets/custom.css <<'EOF_CSS'
           /* ===== TizenTube Android - custom UI tweaks (edit freely) ===== */
 
@@ -1301,17 +967,11 @@ jobs:
             background-image: none !important;
           }
 
-          /* 0c) Welcome screen wordmark: replace fullcolor_white_96px.png with the Premium truncated wordmark */
-          .t6OPnf {
-            background-image: url("https://www.gstatic.com/youtube/img/branding/livingroom/premium/wordmark_truncated/fullcolor_white_57_2x_v2.png") !important;
-            background-size: contain !important;
-            background-repeat: no-repeat !important;
-          }
-
-          /* 1) Seek bar: preloaded/buffered part -> light white (was dark grey) */
+          /* 1) Seek bar: preloaded/buffered part -> soft translucent white (low opacity) so the
+                played/main progress stays clearly visible on top of it */
           ytlr-progress-bar .tkZjRe,
           ytlr-progress-bar .dySudf > div:first-child {
-            background-color: rgba(255, 255, 255, 0.55) !important;
+            background-color: rgba(255, 255, 255, 0.28) !important;
           }
 
           /* 2) Like / Dislike / Comments / Save  and  CC / Settings groups -> liquid glass
@@ -1357,6 +1017,18 @@ jobs:
             exit 1
           fi
           (command -v ffprobe >/dev/null 2>&1 && ffprobe -v error -show_entries format=duration:stream=codec_name,width,height -of default=nw=1 "$V") || true
+
+      - name: Download replacement wordmark (served by the app instead of fullcolor_white_96px.png)
+        run: |
+          set -e
+          W=android-app/app/src/main/assets/wordmark.png
+          mkdir -p "$(dirname "$W")"
+          curl -fsSL --retry 5 --retry-delay 3 -o "$W" \
+            "https://www.gstatic.com/youtube/img/branding/livingroom/premium/wordmark_truncated/fullcolor_white_57_2x_v2.png"
+          SZ=$(stat -c%s "$W")
+          echo "wordmark.png size: $SZ bytes"
+          test "$SZ" -gt 500 || { echo "::error::wordmark download failed"; exit 1; }
+          identify "$W" || true
 
       - name: Add userscript and icons
         run: |
@@ -1423,7 +1095,6 @@ jobs:
           gradle -p android-app assembleRelease --no-daemon --stacktrace \
             -PverName="$APP_VER" \
             -PverCode="${{ github.run_number }}" \
-            -PcapEnabled="$CAP_ENABLED" \
             -PuaKey="$UA_KEY"
 
       - name: Collect APK
