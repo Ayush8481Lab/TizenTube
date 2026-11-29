@@ -4,9 +4,9 @@ name: Build TizenTube Android APK
 # Run: Actions tab -> "Build TizenTube Android APK" -> Run workflow
 # Result: artifact "TizenTube-Android-APK" (zip containing the .apk)
 #
-# The app installs as com.amazon.firetv.youtube, so the Fire TV remote's YouTube button and Alexa "open YouTube" open THIS app.
+# The app installs as com.google.android.youtubep.tv, so the remote's YouTube button and Google Assistant open THIS app.
 # Android refuses two apps with one package id and different signatures: remove the original first:
-#   adb shell pm uninstall -k --user 0 com.amazon.firetv.youtube
+#   adb shell pm uninstall -k --user 0 com.google.android.youtube.tv
 #
 # Switches in MainActivity.java:  KEEP_WARM, KEEP_ALIVE_SERVICE (instant reopen while the app is kept in memory).
 # MINIFY_USERSCRIPT below: "0" skips minifying userScript.js.
@@ -282,7 +282,7 @@ jobs:
               compileSdk 34
 
               defaultConfig {
-                  applicationId 'com.amazon.firetv.youtube'
+                  applicationId 'com.google.android.youtube.tv'
                   minSdk 21
                   targetSdk 34
                   versionCode verCode
@@ -363,7 +363,7 @@ jobs:
                       android:screenOrientation="sensorLandscape"
                       android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density">
 
-                      <!-- video links used by Alexa / Fire TV, Cast and other apps: vnd.youtube:ID, youtube://www.youtube.com/watch?v=ID -->
+                      <!-- video links used by the Assistant, Cast and other apps: vnd.youtube:ID, youtube://www.youtube.com/watch?v=ID -->
                       <intent-filter>
                           <action android:name="android.intent.action.VIEW" />
                           <category android:name="android.intent.category.DEFAULT" />
@@ -386,9 +386,13 @@ jobs:
                           <data android:host="youtu.be" />
                       </intent-filter>
 
-                      <!-- Alexa / Fire TV voice search: "play ... on YouTube", "search ... on YouTube" (standard Android search intents) -->
+                      <!-- Google Assistant / TV voice search: "play ... on YouTube", "search ... on YouTube" -->
                       <intent-filter>
                           <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="com.google.android.gms.actions.SEARCH_ACTION" />
                           <category android:name="android.intent.category.DEFAULT" />
                       </intent-filter>
                       <intent-filter>
@@ -397,13 +401,13 @@ jobs:
                       </intent-filter>
                   </activity>
 
-                  <!-- The launcher entry. Its class name is the one the real Fire TV YouTube app uses, so the remote's YouTube
-                       button, "adb shell am start -n com.amazon.firetv.youtube/dev.cobalt.app.MainActivity"
-                       and Alexa's "open YouTube" all land here, whether they start the app by package or by component.
+                  <!-- The launcher entry. Its class name is the one the real YouTube for Android TV uses, so a remote YouTube
+                       button, "adb shell am start -n com.google.android.youtube.tv/com.google.android.apps.youtube.tv.activity.ShellActivity"
+                       and the Assistant's "open YouTube" all land here, whether they start the app by package or by component.
                        icon + banner + label are repeated: TV launchers read the launcher entry first and fall back to the
                        square icon when no banner is found there. -->
                   <activity-alias
-                      android:name="dev.cobalt.app.MainActivity"
+                      android:name="com.google.android.apps.youtube.tv.activity.ShellActivity"
                       android:targetActivity=".MainActivity"
                       android:exported="true"
                       android:label="You Tube"
@@ -1168,10 +1172,11 @@ jobs:
                   }
               }
 
-              // ------------------------------------------------------------------ remote YouTube button / video links / Alexa
+              // ------------------------------------------------------------------ remote YouTube button / video links / Google Assistant
 
               private static final String TV_BASE = "https://www.youtube.com/tv";
               private static final String ACTION_MEDIA_PLAY_FROM_SEARCH = "android.media.action.MEDIA_PLAY_FROM_SEARCH";
+              private static final String ACTION_GMS_SEARCH = "com.google.android.gms.actions.SEARCH_ACTION";
               // Only used for the one search request the app makes itself (voice query -> video id). Generic on purpose.
               private static final String SEARCH_UA =
                       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -1207,6 +1212,7 @@ jobs:
                               url = urlFromUri(d);
                               if (url == null) query = queryFromUri(d);                  // youtube.com/results?search_query=...
                           } else if (ACTION_MEDIA_PLAY_FROM_SEARCH.equals(action)
+                                  || ACTION_GMS_SEARCH.equals(action)
                                   || Intent.ACTION_SEARCH.equals(action)) {
                               query = queryFromExtras(in);
                           }
@@ -1228,7 +1234,7 @@ jobs:
                   web.loadUrl(url);
               }
 
-              /** Search text sent by Alexa / the TV's voice search / a SEARCH intent. */
+              /** Search text sent by Google Assistant / the TV's voice search / a SEARCH intent. */
               private static String queryFromExtras(Intent in) {
                   String q = in.getStringExtra(android.app.SearchManager.QUERY);
                   if (q == null || q.trim().isEmpty()) q = in.getStringExtra("android.intent.extra.title");
