@@ -4,10 +4,12 @@ name: Build TizenTube Android APK
 # Run: Actions tab -> "Build TizenTube Android APK" -> Run workflow
 # Result: artifact "TizenTube-Android-APK" (zip containing the .apk)
 #
-# The app installs as com.google.android.youtubep.tv, so the remote's YouTube button and Google Assistant open THIS app.
+# The app installs as com.amazon.firetv.youtube, so the Fire TV remote's YouTube button and Alexa "open YouTube" open THIS app.
 # Android refuses two apps with one package id and different signatures: remove the original first:
-#   adb shell pm uninstall -k --user 0 com.google.android.youtube.tv
+#   adb shell pm uninstall -k --user 0 com.amazon.firetv.youtube
 #
+# Voice (Alexa): open | play <x> | search <x>. MainActivity.java DEBUG_INTENTS=true shows every incoming intent as a toast
+# (also logcat tag TTIntent) - set it to false once voice works.
 # Switches in MainActivity.java:  KEEP_WARM, KEEP_ALIVE_SERVICE (instant reopen while the app is kept in memory).
 # MINIFY_USERSCRIPT below: "0" skips minifying userScript.js.
 
@@ -282,7 +284,7 @@ jobs:
               compileSdk 34
 
               defaultConfig {
-                  applicationId 'com.google.android.youtube.tv'
+                  applicationId 'com.amazon.firetv.youtube'
                   minSdk 21
                   targetSdk 34
                   versionCode verCode
@@ -363,7 +365,7 @@ jobs:
                       android:screenOrientation="sensorLandscape"
                       android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density">
 
-                      <!-- video links used by the Assistant, Cast and other apps: vnd.youtube:ID, youtube://www.youtube.com/watch?v=ID -->
+                      <!-- video links used by Alexa / Fire TV, Cast and other apps: vnd.youtube:ID, youtube://www.youtube.com/watch?v=ID -->
                       <intent-filter>
                           <action android:name="android.intent.action.VIEW" />
                           <category android:name="android.intent.category.DEFAULT" />
@@ -386,28 +388,28 @@ jobs:
                           <data android:host="youtu.be" />
                       </intent-filter>
 
-                      <!-- Google Assistant / TV voice search: "play ... on YouTube", "search ... on YouTube" -->
+                      <!-- Alexa / Fire TV voice search: "play ... on YouTube", "search ... on YouTube" (standard Android search intents) -->
                       <intent-filter>
                           <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
-                          <category android:name="android.intent.category.DEFAULT" />
-                      </intent-filter>
-                      <intent-filter>
-                          <action android:name="com.google.android.gms.actions.SEARCH_ACTION" />
                           <category android:name="android.intent.category.DEFAULT" />
                       </intent-filter>
                       <intent-filter>
                           <action android:name="android.intent.action.SEARCH" />
                           <category android:name="android.intent.category.DEFAULT" />
                       </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.WEB_SEARCH" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
                   </activity>
 
-                  <!-- The launcher entry. Its class name is the one the real YouTube for Android TV uses, so a remote YouTube
-                       button, "adb shell am start -n com.google.android.youtube.tv/com.google.android.apps.youtube.tv.activity.ShellActivity"
-                       and the Assistant's "open YouTube" all land here, whether they start the app by package or by component.
+                  <!-- The launcher entry. Its class name is the one the real Fire TV YouTube app uses, so the remote's YouTube
+                       button, "adb shell am start -n com.amazon.firetv.youtube/dev.cobalt.app.MainActivity"
+                       and Alexa's "open YouTube" all land here, whether they start the app by package or by component.
                        icon + banner + label are repeated: TV launchers read the launcher entry first and fall back to the
                        square icon when no banner is found there. -->
                   <activity-alias
-                      android:name="com.google.android.apps.youtube.tv.activity.ShellActivity"
+                      android:name="dev.cobalt.app.MainActivity"
                       android:targetActivity=".MainActivity"
                       android:exported="true"
                       android:label="You Tube"
@@ -469,6 +471,7 @@ jobs:
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
+          import android.util.Log;
           import android.view.Gravity;
           import android.view.KeyEvent;
           import android.view.View;
@@ -1172,201 +1175,434 @@ jobs:
                   }
               }
 
-              // ------------------------------------------------------------------ remote YouTube button / video links / Google Assistant
+              // ------------------------------------------------------------------ remote YouTube button / video links / Alexa voice
+          //
+          // Three voice commands are understood:
+          //   OPEN            "Alexa, open YouTube"                  -> home (cold start) / stay where we are (already open)
+          //   SEARCH AND PLAY "Alexa, play Bhajan on YouTube"        -> first matching video starts playing
+          //   SEARCH RESULTS  "Alexa, search Bhajan on YouTube"      -> YouTube TV search page for "Bhajan"
+          // Alexa does not send one fixed intent, so EVERYTHING that reaches the app is inspected: intent data (links),
+          // Cobalt style "--url=" launch args, and every text extra that looks like a query (query, search_query, text, title,
+          // keywords, artist ...). Spoken words in front/behind the query ("play", "search", "on YouTube", Hindi "chalao",
+          // "YouTube par" ...) are removed and also decide play vs. results when the intent itself does not say.
 
-              private static final String TV_BASE = "https://www.youtube.com/tv";
-              private static final String ACTION_MEDIA_PLAY_FROM_SEARCH = "android.media.action.MEDIA_PLAY_FROM_SEARCH";
-              private static final String ACTION_GMS_SEARCH = "com.google.android.gms.actions.SEARCH_ACTION";
-              // Only used for the one search request the app makes itself (voice query -> video id). Generic on purpose.
-              private static final String SEARCH_UA =
-                      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-              private static final Pattern VIDEO_ID = Pattern.compile("^[A-Za-z0-9_-]{11}$");
+          // true = every voice/launch intent is shown on screen as a toast and written to logcat (tag TTIntent), together with what
+          //        the app understood. Use it once to see what Alexa really sends, then set false.
+          private static final boolean DEBUG_INTENTS = true;
+          private static final String TAG = "TTIntent";
 
-              /** Already running (singleTask) and something new arrives: the YouTube button, a voice command, a shared link. */
-              @Override
-              protected void onNewIntent(Intent intent) {
-                  super.onNewIntent(intent);
-                  setIntent(intent);
-                  if (splash != null && !splashDone) endSplash();
-                  if (!bootReady) {
-                      // boot script not built yet: keep the newest request, onBootReady() will handle it
-                      launchIntent = intent;
-                      return;
-                  }
-                  routeIntent(intent, false);
+          private static final String TV_BASE = "https://www.youtube.com/tv";
+          // Search results page of YouTube TV. If a future YouTube version changes the route, only this line needs a change.
+          private static final String SEARCH_URL_FMT = TV_BASE + "#/search?q=";
+          private static final String ACTION_MEDIA_PLAY_FROM_SEARCH = "android.media.action.MEDIA_PLAY_FROM_SEARCH";
+          // Only used for the one search request the app makes itself (voice query -> video id). Generic on purpose.
+          private static final String SEARCH_UA =
+                  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+          private static final Pattern VIDEO_ID = Pattern.compile("^[A-Za-z0-9_-]{11}$");
+
+          private static final int CI = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
+          private static final Pattern LEAD_YT = Pattern.compile("^you\\s*tube\\s+(?:par|pe|per|se|on)\\s+", CI);
+          private static final Pattern TAIL_YT = Pattern.compile(
+                  "\\s+(?:on|in|from|at|par|pe|per|se)?\\s*you\\s*tube\\s*(?:par|pe|per|se|on)?\\s*(?:chalao|bajao|play|search|dhundo|khojo)?\\s*$", CI);
+          private static final Pattern LEAD_PLAY = Pattern.compile(
+                  "^(?:please\\s+)?(play|watch|chalao|chala\\s*do|bajao|baja\\s*do)\\s+(.+)$", CI);
+          private static final Pattern LEAD_SEARCH = Pattern.compile(
+                  "^(?:please\\s+)?(?:search(?:\\s+for)?|find|look\\s+up|dhundo|khojo)\\s+(.+)$", CI);
+          private static final Pattern TAIL_VERB = Pattern.compile(
+                  "\\s+(?:chalao|chala\\s*do|bajao|baja\\s*do|play\\s*karo|search\\s*karo|dhundo|khojo)\\s*$", CI);
+
+          /** What an incoming intent asks for. */
+          private static final class Cmd {
+              String url;        // open this YouTube TV page (a video / playlist link)
+              String query;      // spoken or typed search text
+              boolean play;      // true = play the best match, false = show search results
+          }
+
+          /** Already running (singleTask) and something new arrives: the YouTube button, a voice command, a shared link. */
+          @Override
+          protected void onNewIntent(Intent intent) {
+              super.onNewIntent(intent);
+              setIntent(intent);
+              if (splash != null && !splashDone) endSplash();
+              if (!bootReady) {
+                  // boot script not built yet: keep the newest request, onBootReady() will handle it
+                  launchIntent = intent;
+                  return;
+              }
+              routeIntent(intent, false);
+          }
+
+          /**
+           * Decides what an incoming intent means.
+           *   video / playlist link          -> open that video in YouTube TV
+           *   "play X"                       -> find the best matching video and play it
+           *   "search X"                     -> YouTube TV search results for X
+           *   anything else (YouTube button) -> home on a cold start, stay where we are if already open
+           */
+          private void routeIntent(Intent in, boolean cold) {
+              Cmd c = new Cmd();
+              try {
+                  c = parseIntent(in);
+              } catch (Throwable t) {
               }
 
-              /**
-               * Decides what an incoming intent means.
-               *   video / playlist link          -> open that video in YouTube TV
-               *   voice or text search           -> find the best matching video and play it
-               *   anything else (YouTube button) -> home on a cold start, stay where we are if already open
-               */
-              private void routeIntent(Intent in, boolean cold) {
-                  String url = null, query = null;
-                  try {
-                      if (in != null) {
-                          String action = in.getAction();
-                          Uri d = in.getData();
-                          if (Intent.ACTION_VIEW.equals(action) && d != null) {
-                              url = urlFromUri(d);
-                              if (url == null) query = queryFromUri(d);                  // youtube.com/results?search_query=...
-                          } else if (ACTION_MEDIA_PLAY_FROM_SEARCH.equals(action)
-                                  || ACTION_GMS_SEARCH.equals(action)
-                                  || Intent.ACTION_SEARCH.equals(action)) {
-                              query = queryFromExtras(in);
+              if (DEBUG_INTENTS) debugIntent(in, c);
+
+              if (c.url != null) {
+                  loadTv(c.url);
+              } else if (c.query != null) {
+                  if (c.play) resolveAndPlay(c.query, cold);
+                  else loadTv(SEARCH_URL_FMT + encode(c.query));
+              } else if (cold) {
+                  web.loadUrl(START_URL);
+              }
+          }
+
+          private void loadTv(String url) {
+              offlineShown = false;
+              web.loadUrl(url);
+          }
+
+          private static String encode(String q) {
+              try {
+                  return URLEncoder.encode(q, "UTF-8").replace("+", "%20");
+              } catch (Exception e) {
+                  return q;
+              }
+          }
+
+          // ---- intent analysis
+
+          private Cmd parseIntent(Intent in) {
+              Cmd c = new Cmd();
+              if (in == null) return c;
+              String action = in.getAction();
+
+              // 1) intent data: a video link, a results link, or any link with a query parameter
+              Uri d = in.getData();
+              if (d != null) {
+                  String u = urlFromUri(d);
+                  if (u != null) { c.url = u; return c; }
+                  String q = queryFromUri(d);
+                  if (q == null) q = queryParamAny(d);
+                  if (q != null) c.query = q;
+              }
+
+              Bundle ex = in.getExtras();
+              if (ex != null) {
+                  // 2) links hidden in extras ("--url=..." launch args of Cobalt style apps, vnd.youtube:ID, https://youtu.be/ID ...)
+                  if (c.query == null) {
+                      scanLinks(ex, c, 0);
+                      if (c.url != null) return c;
+                  }
+                  // 3) plain text extras
+                  if (c.query == null) c.query = queryFromBundle(ex, 0);
+              }
+
+              if (c.query == null) return c;
+
+              // 4) clean the spoken text and decide play vs. results
+              String q = c.query.trim();
+              boolean explicitPlay = false, explicitSearch = false;
+              q = LEAD_YT.matcher(q).replaceFirst("");
+              q = TAIL_YT.matcher(q).replaceFirst("");
+              Matcher m = LEAD_PLAY.matcher(q);
+              if (m.matches()) {
+                  explicitPlay = true;
+                  q = m.group(2);
+              } else {
+                  m = LEAD_SEARCH.matcher(q);
+                  if (m.matches()) {
+                      explicitSearch = true;
+                      q = m.group(1);
+                  }
+              }
+              q = TAIL_VERB.matcher(q).replaceFirst("");
+              q = TAIL_YT.matcher(q).replaceFirst("").trim();
+              c.query = q.isEmpty() ? null : q;
+
+              boolean playIntent = ACTION_MEDIA_PLAY_FROM_SEARCH.equals(action);
+              c.play = explicitPlay || (!explicitSearch && playIntent);
+              return c;
+          }
+
+          /** Search text in the query part or in the "#/search?q=" / "#/results?search_query=" part of a YouTube link. */
+          private static String queryParamAny(Uri d) {
+              try {
+                  if (d.isOpaque()) return null;
+                  String[] keys = {"q", "query", "search_query", "search", "keywords", "term"};
+                  for (String k : keys) {
+                      String v = d.getQueryParameter(k);
+                      if (v != null && !v.trim().isEmpty()) return v.trim();
+                  }
+              } catch (Throwable t) {
+              }
+              return null;
+          }
+
+          /** Links inside extras: strings, string arrays, string lists and nested bundles. */
+          @SuppressWarnings("deprecation")
+          private void scanLinks(Bundle b, Cmd c, int depth) {
+              try {
+                  for (String k : b.keySet()) {
+                      Object v = b.get(k);
+                      if (v instanceof Bundle) {
+                          if (depth < 2) scanLinks((Bundle) v, c, depth + 1);
+                      } else {
+                          for (String s : stringsOf(v)) {
+                              String x = s == null ? "" : s.trim();
+                              if (x.startsWith("--url=") || x.startsWith("--link=")) x = x.substring(x.indexOf('=') + 1);
+                              else if (!(x.startsWith("http") || x.startsWith("vnd.youtube") || x.startsWith("youtube:"))) continue;
+                              Uri u = Uri.parse(x);
+                              String link = urlFromUri(u);
+                              if (link != null) { c.url = link; return; }
+                              String q = queryFromUri(u);
+                              if (q != null) { c.query = q; return; }
                           }
+                      }
+                      if (c.url != null || c.query != null) return;
+                  }
+              } catch (Throwable t) {
+              }
+          }
+
+          private static java.util.ArrayList<String> stringsOf(Object v) {
+              java.util.ArrayList<String> out = new java.util.ArrayList<>();
+              if (v instanceof CharSequence) {
+                  out.add(v.toString());
+              } else if (v instanceof String[]) {
+                  for (String s : (String[]) v) out.add(s);
+              } else if (v instanceof CharSequence[]) {
+                  for (CharSequence s : (CharSequence[]) v) out.add(s == null ? null : s.toString());
+              } else if (v instanceof java.util.List) {
+                  for (Object o : (java.util.List<?>) v) if (o instanceof CharSequence) out.add(o.toString());
+              }
+              return out;
+          }
+
+          /** The text extra that most likely is the spoken query (best matching key name wins). */
+          @SuppressWarnings("deprecation")
+          private static String queryFromBundle(Bundle b, int depth) {
+              String best = null;
+              int bestRank = 999;
+              try {
+                  for (String k : b.keySet()) {
+                      Object v = b.get(k);
+                      if (v instanceof Bundle) {
+                          if (depth < 2 && best == null) {
+                              String r = queryFromBundle((Bundle) v, depth + 1);
+                              if (r != null) { best = r; bestRank = 500; }
+                          }
+                          continue;
+                      }
+                      int rank = keyRank(k);
+                      if (rank < 0 || rank >= bestRank) continue;
+                      java.util.ArrayList<String> vals = stringsOf(v);
+                      if (vals.isEmpty() || vals.get(0) == null) continue;
+                      String s = vals.get(0).trim();
+                      if (s.length() < 2 || s.length() > 200) continue;
+                      if (s.contains("://") || s.startsWith("vnd.") || s.startsWith("--")) continue;
+                      best = s;
+                      bestRank = rank;
+                  }
+              } catch (Throwable t) {
+              }
+              return best;
+          }
+
+          /** How likely an extra with this key holds the spoken query. -1 = never, 0 = best. */
+          private static int keyRank(String key) {
+              if (key == null) return -1;
+              String k = key.toLowerCase(Locale.US);
+              String[] bad = {"package", "class", "component", "locale", "lang", "token", "session", "account",
+                      "country", "region", "referrer", "source", "focus", "uri", "url", "device", "user"};
+              for (String b : bad) if (k.contains(b)) return -1;
+              if (k.equals("query")) return 0;
+              if (k.contains("query")) return 1;
+              if (k.contains("search") || k.contains("keyword")) return 2;
+              if (k.contains("utterance") || k.contains("phrase") || k.contains("speech") || k.contains("results")) return 3;
+              if (k.equals("android.intent.extra.text") || k.endsWith("extra.title") || k.equals("title")) return 4;
+              if (k.contains("song") || k.contains("artist") || k.contains("album") || k.contains("genre")
+                      || k.contains("video") || k.contains("term") || k.equals("q") || k.equals("text") || k.equals("name")) return 5;
+              return -1;
+          }
+
+          // ---- debug
+
+          @SuppressWarnings("deprecation")
+          private static String describeIntent(Intent in) {
+              if (in == null) return "null";
+              StringBuilder sb = new StringBuilder();
+              sb.append("action=").append(in.getAction());
+              sb.append("\ndata=").append(in.getDataString());
+              if (in.getType() != null) sb.append("\ntype=").append(in.getType());
+              if (in.getComponent() != null) sb.append("\ncomp=").append(in.getComponent().getShortClassName());
+              if (in.getCategories() != null) sb.append("\ncat=").append(in.getCategories());
+              Bundle ex = in.getExtras();
+              if (ex != null) {
+                  try {
+                      for (String k : ex.keySet()) {
+                          Object v = ex.get(k);
+                          String s;
+                          if (v instanceof Object[]) s = Arrays.toString((Object[]) v);
+                          else s = String.valueOf(v);
+                          sb.append("\n+ ").append(k).append("=").append(s);
                       }
                   } catch (Throwable t) {
                   }
-
-                  if (url != null) {
-                      loadTv(url);
-                  } else if (query != null) {
-                      resolveAndPlay(query, cold);
-                  } else if (cold) {
-                      web.loadUrl(START_URL);
-                  }
               }
+              return sb.toString();
+          }
 
-              private void loadTv(String url) {
-                  offlineShown = false;
-                  web.loadUrl(url);
+          private void debugIntent(Intent in, Cmd c) {
+              try {
+                  String what = c.url != null ? "OPEN " + c.url
+                          : c.query != null ? (c.play ? "PLAY '" : "RESULTS '") + c.query + "'"
+                          : "HOME";
+                  String msg = describeIntent(in) + "\n=> " + what;
+                  Log.d(TAG, msg);
+                  final String shown = msg.length() > 700 ? msg.substring(0, 700) + " ..." : msg;
+                  ui.post(() -> Toast.makeText(MainActivity.this, shown, Toast.LENGTH_LONG).show());
+              } catch (Throwable ignored) {
               }
+          }
 
-              /** Search text sent by Google Assistant / the TV's voice search / a SEARCH intent. */
-              private static String queryFromExtras(Intent in) {
-                  String q = in.getStringExtra(android.app.SearchManager.QUERY);
-                  if (q == null || q.trim().isEmpty()) q = in.getStringExtra("android.intent.extra.title");
-                  if (q == null || q.trim().isEmpty()) return null;
-                  return q.trim();
-              }
+          private static boolean isYoutubeHost(String host) {
+              return host.equals("youtu.be") || host.equals("youtube.com") || host.endsWith(".youtube.com");
+          }
 
-              private static boolean isYoutubeHost(String host) {
-                  return host.equals("youtu.be") || host.equals("youtube.com") || host.endsWith(".youtube.com");
-              }
-
-              private static String queryFromUri(Uri d) {
-                  try {
-                      String host = d.getHost() == null ? "" : d.getHost().toLowerCase(Locale.US);
-                      if (!isYoutubeHost(host) || d.isOpaque()) return null;
-                      List<String> seg = d.getPathSegments();
-                      if (seg.isEmpty() || !"results".equals(seg.get(0))) return null;
+          /** Search text of a YouTube link: youtube.com/results?search_query=... or the "#/search?q=..." route. */
+          private static String queryFromUri(Uri d) {
+              try {
+                  String host = d.getHost() == null ? "" : d.getHost().toLowerCase(Locale.US);
+                  if (!isYoutubeHost(host) || d.isOpaque()) return null;
+                  List<String> seg = d.getPathSegments();
+                  if (!seg.isEmpty() && "results".equals(seg.get(0))) {
                       String q = d.getQueryParameter("search_query");
                       if (q == null) q = d.getQueryParameter("q");
-                      return (q == null || q.trim().isEmpty()) ? null : q.trim();
-                  } catch (Throwable t) {
-                      return null;
+                      if (q != null && !q.trim().isEmpty()) return q.trim();
                   }
-              }
-
-              /** vnd.youtube:ID, vnd.youtube://ID?list=..., youtube://www.youtube.com/watch?v=ID, https://youtu.be/ID, /shorts/ID ... */
-              private static String urlFromUri(Uri d) {
-                  String scheme = d.getScheme() == null ? "" : d.getScheme().toLowerCase(Locale.US);
-                  String id = null, list = null, t = null;
-
-                  if (scheme.equals("vnd.youtube") || scheme.equals("vnd.youtube.launch")) {
-                      String ssp = d.getSchemeSpecificPart();                // "ID", "//ID" or "ID?list=..." (opaque URI)
-                      if (ssp == null) ssp = "";
-                      while (ssp.startsWith("/")) ssp = ssp.substring(1);
-                      String qs = "";
-                      int q = ssp.indexOf('?');
-                      if (q >= 0) { qs = ssp.substring(q + 1); ssp = ssp.substring(0, q); }
-                      int sl = ssp.indexOf('/');
-                      if (sl >= 0) ssp = ssp.substring(0, sl);
-                      id = ssp;
-                      Uri qu = Uri.parse("http://x/?" + qs);
-                      list = qu.getQueryParameter("list");
-                      t = qu.getQueryParameter("t");
-                  } else if (scheme.equals("http") || scheme.equals("https") || scheme.equals("youtube")) {
-                      String host = d.getHost() == null ? "" : d.getHost().toLowerCase(Locale.US);
-                      if (!isYoutubeHost(host) || d.isOpaque()) return null;
-                      List<String> seg = d.getPathSegments();
-                      list = d.getQueryParameter("list");
-                      t = d.getQueryParameter("t");
-                      if (t == null) t = d.getQueryParameter("start");
-                      if (host.equals("youtu.be")) {
-                          if (!seg.isEmpty()) id = seg.get(0);
-                      } else if (!seg.isEmpty()) {
-                          String p0 = seg.get(0);
-                          if (p0.equals("watch") || p0.equals("tv")) id = d.getQueryParameter("v");
-                          else if ((p0.equals("shorts") || p0.equals("live") || p0.equals("embed") || p0.equals("v")) && seg.size() > 1) id = seg.get(1);
-                      }
-                  } else {
-                      return null;
+                  String f = d.getFragment();                                   // https://www.youtube.com/tv#/search?q=...
+                  if (f != null && f.contains("?") && (f.startsWith("/search") || f.startsWith("/results"))) {
+                      Uri fu = Uri.parse("http://x/?" + f.substring(f.indexOf('?') + 1));
+                      String q = fu.getQueryParameter("q");
+                      if (q == null) q = fu.getQueryParameter("query");
+                      if (q == null) q = fu.getQueryParameter("search_query");
+                      if (q != null && !q.trim().isEmpty()) return q.trim();
                   }
-
-                  if (id != null && !VIDEO_ID.matcher(id).matches()) id = null;
-                  if (list != null && !list.matches("[A-Za-z0-9_-]{10,60}")) list = null;
-                  if (id == null && list == null) return null;
-
-                  StringBuilder sb = new StringBuilder(TV_BASE).append('?');
-                  if (id != null) sb.append("v=").append(id);
-                  if (list != null) sb.append(id != null ? "&list=" : "list=").append(list);
-                  if (id != null && t != null && t.matches("\\d{1,6}s?")) sb.append("&t=").append(t.replace("s", "")).append('s');
-                  return sb.toString();
+                  return null;
+              } catch (Throwable t) {
+                  return null;
               }
+          }
 
-              /** A spoken / typed query -> best matching video -> played in YouTube TV. */
-              private void resolveAndPlay(final String query, final boolean cold) {
-                  new Thread(() -> {
-                      String id = null;
-                      String direct = null;
-                      try {
-                          // the "query" can itself be a link or a bare video id
-                          if (query.startsWith("http") || query.startsWith("vnd.youtube")) direct = urlFromUri(Uri.parse(query));
-                          else if (VIDEO_ID.matcher(query).matches() && !query.contains(" ")) direct = TV_BASE + "?v=" + query;
-                          if (direct == null) id = firstVideoId(query);
-                      } catch (Throwable t) {
-                      }
-                      final String target = direct != null ? direct : (id != null ? TV_BASE + "?v=" + id : null);
-                      ui.post(() -> {
-                          if (isFinishing()) return;
-                          if (target != null) {
-                              loadTv(target);
-                          } else {
-                              Toast.makeText(MainActivity.this, "No video found for: " + query, Toast.LENGTH_LONG).show();
-                              if (cold) web.loadUrl(START_URL);
-                          }
-                      });
-                  }, "tt-search").start();
-              }
+          /** vnd.youtube:ID, vnd.youtube://ID?list=..., youtube://www.youtube.com/watch?v=ID, https://youtu.be/ID, /shorts/ID ... */
+          private static String urlFromUri(Uri d) {
+              String scheme = d.getScheme() == null ? "" : d.getScheme().toLowerCase(Locale.US);
+              String id = null, list = null, t = null;
 
-              /** Top real video of a YouTube search (ads, shorts and channels are skipped). Runs on a worker thread. */
-              private static String firstVideoId(String q) throws Exception {
-                  String[] filters = {"&sp=EgIQAQ%253D%253D", ""};      // first "videos only", then unfiltered
-                  for (String sp : filters) {
-                      HttpURLConnection c = null;
-                      try {
-                          c = (HttpURLConnection) new URL("https://www.youtube.com/results?search_query="
-                                  + URLEncoder.encode(q, "UTF-8") + sp).openConnection();
-                          c.setConnectTimeout(8000);
-                          c.setReadTimeout(12000);
-                          c.setRequestProperty("User-Agent", SEARCH_UA);
-                          c.setRequestProperty("Accept-Language", Locale.getDefault().toLanguageTag());   // language is the one thing we share
-                          c.setRequestProperty("Cookie", "CONSENT=YES+1; SOCS=CAI");                     // skips the EU consent page
-                          if (c.getResponseCode() != 200) continue;
-
-                          ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                          try (InputStream in = c.getInputStream()) {
-                              byte[] buf = new byte[16384];
-                              int n, total = 0;
-                              while ((n = in.read(buf)) > 0 && total < 3000000) { bo.write(buf, 0, n); total += n; }
-                          }
-                          String body = new String(bo.toByteArray(), StandardCharsets.UTF_8);
-                          Matcher m = Pattern.compile("\"videoRenderer\":\\{\"videoId\":\"([A-Za-z0-9_-]{11})\"").matcher(body);
-                          if (m.find()) return m.group(1);
-                          m = Pattern.compile("\"videoId\":\"([A-Za-z0-9_-]{11})\"").matcher(body);
-                          if (m.find()) return m.group(1);
-                      } finally {
-                          if (c != null) c.disconnect();
-                      }
+              if (scheme.equals("vnd.youtube") || scheme.equals("vnd.youtube.launch")) {
+                  String ssp = d.getSchemeSpecificPart();                // "ID", "//ID" or "ID?list=..." (opaque URI)
+                  if (ssp == null) ssp = "";
+                  while (ssp.startsWith("/")) ssp = ssp.substring(1);
+                  String qs = "";
+                  int q = ssp.indexOf('?');
+                  if (q >= 0) { qs = ssp.substring(q + 1); ssp = ssp.substring(0, q); }
+                  int sl = ssp.indexOf('/');
+                  if (sl >= 0) ssp = ssp.substring(0, sl);
+                  id = ssp;
+                  Uri qu = Uri.parse("http://x/?" + qs);
+                  list = qu.getQueryParameter("list");
+                  t = qu.getQueryParameter("t");
+              } else if (scheme.equals("http") || scheme.equals("https") || scheme.equals("youtube")) {
+                  String host = d.getHost() == null ? "" : d.getHost().toLowerCase(Locale.US);
+                  if (!isYoutubeHost(host) || d.isOpaque()) return null;
+                  List<String> seg = d.getPathSegments();
+                  list = d.getQueryParameter("list");
+                  t = d.getQueryParameter("t");
+                  if (t == null) t = d.getQueryParameter("start");
+                  if (host.equals("youtu.be")) {
+                      if (!seg.isEmpty()) id = seg.get(0);
+                  } else if (!seg.isEmpty()) {
+                      String p0 = seg.get(0);
+                      if (p0.equals("watch") || p0.equals("tv")) id = d.getQueryParameter("v");
+                      else if ((p0.equals("shorts") || p0.equals("live") || p0.equals("embed") || p0.equals("v")) && seg.size() > 1) id = seg.get(1);
                   }
+              } else {
                   return null;
               }
 
+              if (id != null && !VIDEO_ID.matcher(id).matches()) id = null;
+              if (list != null && !list.matches("[A-Za-z0-9_-]{10,60}")) list = null;
+              if (id == null && list == null) return null;
 
-              // ------------------------------------------------------------------ keys
+              StringBuilder sb = new StringBuilder(TV_BASE).append('?');
+              if (id != null) sb.append("v=").append(id);
+              if (list != null) sb.append(id != null ? "&list=" : "list=").append(list);
+              if (id != null && t != null && t.matches("\\d{1,6}s?")) sb.append("&t=").append(t.replace("s", "")).append('s');
+              return sb.toString();
+          }
+
+          /** A spoken / typed query -> best matching video -> played in YouTube TV. */
+          private void resolveAndPlay(final String query, final boolean cold) {
+              new Thread(() -> {
+                  String id = null;
+                  String direct = null;
+                  try {
+                      // the "query" can itself be a link or a bare video id
+                      if (query.startsWith("http") || query.startsWith("vnd.youtube")) direct = urlFromUri(Uri.parse(query));
+                      else if (VIDEO_ID.matcher(query).matches() && !query.contains(" ")) direct = TV_BASE + "?v=" + query;
+                      if (direct == null) id = firstVideoId(query);
+                  } catch (Throwable t) {
+                  }
+                  final String target = direct != null ? direct : (id != null ? TV_BASE + "?v=" + id : null);
+                  ui.post(() -> {
+                      if (isFinishing()) return;
+                      if (target != null) {
+                          loadTv(target);
+                      } else {
+                          // nothing found to play: fall back to the search results page so the person still sees something
+                          Toast.makeText(MainActivity.this, "No video found for: " + query, Toast.LENGTH_LONG).show();
+                          loadTv(SEARCH_URL_FMT + encode(query));
+                      }
+                  });
+              }, "tt-search").start();
+          }
+
+          /** Top real video of a YouTube search (ads, shorts and channels are skipped). Runs on a worker thread. */
+          private static String firstVideoId(String q) throws Exception {
+              String[] filters = {"&sp=EgIQAQ%253D%253D", ""};      // first "videos only", then unfiltered
+              for (String sp : filters) {
+                  HttpURLConnection c = null;
+                  try {
+                      c = (HttpURLConnection) new URL("https://www.youtube.com/results?search_query="
+                              + URLEncoder.encode(q, "UTF-8") + sp).openConnection();
+                      c.setConnectTimeout(8000);
+                      c.setReadTimeout(12000);
+                      c.setRequestProperty("User-Agent", SEARCH_UA);
+                      c.setRequestProperty("Accept-Language", Locale.getDefault().toLanguageTag());   // language is the one thing we share
+                      c.setRequestProperty("Cookie", "CONSENT=YES+1; SOCS=CAI");                     // skips the EU consent page
+                      if (c.getResponseCode() != 200) continue;
+
+                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                      try (InputStream in = c.getInputStream()) {
+                          byte[] buf = new byte[16384];
+                          int n, total = 0;
+                          while ((n = in.read(buf)) > 0 && total < 3000000) { bo.write(buf, 0, n); total += n; }
+                      }
+                      String body = new String(bo.toByteArray(), StandardCharsets.UTF_8);
+                      Matcher m = Pattern.compile("\"videoRenderer\":\\{\"videoId\":\"([A-Za-z0-9_-]{11})\"").matcher(body);
+                      if (m.find()) return m.group(1);
+                      m = Pattern.compile("\"videoId\":\"([A-Za-z0-9_-]{11})\"").matcher(body);
+                      if (m.find()) return m.group(1);
+                  } finally {
+                      if (c != null) c.disconnect();
+                  }
+              }
+              return null;
+          }
+
+          // ------------------------------------------------------------------ keys
 
               private static String keyJs(int code, String key) {
                   return "(function(){var t=document.activeElement||document.body;"
