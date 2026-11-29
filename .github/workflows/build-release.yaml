@@ -551,7 +551,6 @@ jobs:
                       "try{var K='ytaf-configuration',M='tt-android-prefs-v4';"
                               + "if(!localStorage[M]){var c={};try{c=JSON.parse(localStorage[K])||{};}catch(e){}"
                               + "c.showWelcomeToast=false;"
-                              + "c.enableWhoIsWatchingMenu=false;"
                               + "c.enableSponsorBlock=true;"                              // "Block Sponsors" ticked
                               + "c.sponsorBlockManualSkips=['intro','outro','filler'];"   // auto skip intro/outro unticked -> Skip button
                               + "c.enableHideEndScreenCards=false;"                       // "Hide endscreens" unticked
@@ -2096,7 +2095,7 @@ jobs:
           command -v convert >/dev/null 2>&1 || (sudo apt-get update -y && sudo apt-get install -y imagemagick)
 
           UA="Mozilla/5.0 (X11; Linux x86_64) TizenTubeBuild/1.0"
-          SQUARE_URL="https://thumb.wikimedia.org/wikipedia/commons/thumb/0/09/YouTube_full-color_icon_%282017%29.svg/3840px-YouTube_full-color_icon_%282017%29.svg.png"
+          SQUARE_URL="https://www.gstatic.com/youtube/img/promos/growth/YTP_logo_social_1200x630.png"
           LAND_URL="https://www.gstatic.com/youtube/img/promos/growth/YTP_logo_social_1200x630.png"
 
           curl -fsSL --retry 4 --retry-delay 3 -A "$UA" -o "$RUNNER_TEMP/square.png" "$SQUARE_URL" || echo "::warning::square logo download failed"
