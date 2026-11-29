@@ -85,9 +85,8 @@ jobs:
                '/* TizenTube entry intentionally removed from YouTube settings */'),
           ])
 
-          # 2) Defaults: no welcome toast, "Who's watching" menu on
+          # 2) Defaults: no welcome toast ("Who's watching" menu stays OFF = TizenTube default)
           patch('config.js', [
-              ("  enableWhoIsWatchingMenu: false,", "  enableWhoIsWatchingMenu: false,"),
               ("showWelcomeToast: true,", "showWelcomeToast: false,"),
           ])
 
@@ -343,7 +342,7 @@ jobs:
 
               <application
                   android:allowBackup="false"
-                  android:icon="@drawable/banner"
+                  android:icon="@mipmap/ic_launcher"
                   android:banner="@drawable/banner"
                   android:label="You Tube"
                   android:hardwareAccelerated="true"
@@ -359,7 +358,7 @@ jobs:
                       android:name=".MainActivity"
                       android:exported="true"
                       android:label="You Tube"
-                      android:icon="@drawable/banner"
+                      android:icon="@mipmap/ic_launcher"
                       android:banner="@drawable/banner"
                       android:launchMode="singleTask"
                       android:screenOrientation="sensorLandscape"
@@ -414,7 +413,7 @@ jobs:
                       android:targetActivity=".MainActivity"
                       android:exported="true"
                       android:label="You Tube"
-                      android:icon="@drawable/banner"
+                      android:icon="@mipmap/ic_launcher"
                       android:banner="@drawable/banner">
 
                       <!-- phone / tablet launcher (square icon) -->
@@ -549,10 +548,10 @@ jobs:
               // One-time preference defaults, forced on first run of this build (also on existing installs).
               // Bump the marker (tt-android-prefs-vN) to force them again.
               private static final String PREFS_JS =
-                      "try{var K='ytaf-configuration',M='tt-android-prefs-v3';"
+                      "try{var K='ytaf-configuration',M='tt-android-prefs-v4';"
                               + "if(!localStorage[M]){var c={};try{c=JSON.parse(localStorage[K])||{};}catch(e){}"
                               + "c.showWelcomeToast=false;"
-                              + "c.enableWhoIsWatchingMenu=true;"
+                              + "c.enableWhoIsWatchingMenu=false;"
                               + "c.enableSponsorBlock=true;"                              // "Block Sponsors" ticked
                               + "c.sponsorBlockManualSkips=['intro','outro','filler'];"   // auto skip intro/outro unticked -> Skip button
                               + "c.enableHideEndScreenCards=false;"                       // "Hide endscreens" unticked
@@ -2097,7 +2096,7 @@ jobs:
           command -v convert >/dev/null 2>&1 || (sudo apt-get update -y && sudo apt-get install -y imagemagick)
 
           UA="Mozilla/5.0 (X11; Linux x86_64) TizenTubeBuild/1.0"
-          SQUARE_URL="https://www.gstatic.com/youtube/img/promos/growth/YTP_logo_social_1200x630.png"
+          SQUARE_URL="https://thumb.wikimedia.org/wikipedia/commons/thumb/0/09/YouTube_full-color_icon_%282017%29.svg/3840px-YouTube_full-color_icon_%282017%29.svg.png"
           LAND_URL="https://www.gstatic.com/youtube/img/promos/growth/YTP_logo_social_1200x630.png"
 
           curl -fsSL --retry 4 --retry-delay 3 -A "$UA" -o "$RUNNER_TEMP/square.png" "$SQUARE_URL" || echo "::warning::square logo download failed"
@@ -2115,53 +2114,27 @@ jobs:
             convert -size 192x192 xc:'#cc0000' -gravity center -fill white -pointsize 90 -annotate 0 'YT' $P/res/mipmap-xxxhdpi/ic_launcher.png
           fi
 
-          # ---------- landscape TV banner = the tile Fire TV / Android TV show on the home screen ----------
-          # Master 1280x720: dark background, red play logo + white "YouTube" text, centred (like the original app's tile).
-          # The SAME picture is also android:icon in the manifest, so a launcher that ignores android:banner and falls
-          # back to the icon still shows the landscape tile and never the old square logo.
-          MASTER="$RUNNER_TEMP/banner_master.png"
-          rm -f "$MASTER" "$RUNNER_TEMP/b_icon.png" "$RUNNER_TEMP/b_text.png" "$RUNNER_TEMP/b_logo.png"
-          if [ -n "$SQ_SRC" ]; then
-            convert "$SQ_SRC" -background none -trim +repage -resize x230 "$RUNNER_TEMP/b_icon.png" || true
-            convert -background none -fill white -font DejaVu-Sans-Bold -pointsize 130 label:YouTube -trim +repage "$RUNNER_TEMP/b_text.png" 2>/dev/null \
-              || convert -background none -fill white -pointsize 130 label:YouTube -trim +repage "$RUNNER_TEMP/b_text.png" 2>/dev/null \
-              || rm -f "$RUNNER_TEMP/b_text.png"
-            if [ -s "$RUNNER_TEMP/b_icon.png" ] && [ -s "$RUNNER_TEMP/b_text.png" ]; then
-              convert "$RUNNER_TEMP/b_icon.png" \( -size 36x10 xc:none \) "$RUNNER_TEMP/b_text.png" \
-                -background none -gravity center +append -resize "1000x420>" "$RUNNER_TEMP/b_logo.png" || true
-            elif [ -s "$RUNNER_TEMP/b_icon.png" ]; then
-              convert "$RUNNER_TEMP/b_icon.png" -resize "x300" "$RUNNER_TEMP/b_logo.png" || true
-            fi
-            if [ -s "$RUNNER_TEMP/b_logo.png" ]; then
-              convert -size 1280x720 xc:'#0f0f0f' "$RUNNER_TEMP/b_logo.png" -gravity center -composite \
-                -alpha off -colorspace sRGB "$MASTER" || rm -f "$MASTER"
-            fi
-          fi
-
+          # ---------- landscape TV banner: the PNG from LAND_URL above (YTP_logo_social_1200x630.png), nothing generated ----------
+          # The picture is NOT cropped: it is scaled to fit each 16:9 size and the few spare pixels at top/bottom are
+          # filled with the picture's own background colour (sampled from its corner), so it looks seamless.
           LAND_SRC=""
-          if [ ! -s "$MASTER" ]; then
-            if [ -s "$RUNNER_TEMP/landscape.png" ] && identify "$RUNNER_TEMP/landscape.png" >/dev/null 2>&1; then
-              LAND_SRC="$RUNNER_TEMP/landscape.png"
-            elif [ -f "$TT_ROOT/standalone/icon_16b9.png" ]; then
-              LAND_SRC="$TT_ROOT/standalone/icon_16b9.png"
-            fi
+          if [ -s "$RUNNER_TEMP/landscape.png" ] && identify "$RUNNER_TEMP/landscape.png" >/dev/null 2>&1; then
+            LAND_SRC="$RUNNER_TEMP/landscape.png"
+          elif [ -f "$TT_ROOT/standalone/icon_16b9.png" ]; then
+            LAND_SRC="$TT_ROOT/standalone/icon_16b9.png"
           fi
-          echo "banner source: $( [ -s "$MASTER" ] && echo generated-master || echo "${LAND_SRC:-red-text-fallback}" )"
+          if [ -z "$LAND_SRC" ]; then
+            echo "::error::landscape banner could not be downloaded from $LAND_URL"
+            exit 1
+          fi
+          convert "$LAND_SRC" -background black -alpha remove -alpha off -colorspace sRGB "$RUNNER_TEMP/land_flat.png"
+          BG=$(convert "$RUNNER_TEMP/land_flat.png" -format '%[pixel:p{2,2}]' info:)
+          echo "banner source: $LAND_SRC  (background $BG)"
 
           mkbanner() {  # $1 = res dir name, $2 = width, $3 = height
             d="$P/res/$1"; mkdir -p "$d"
-            out="$d/banner.png"
-            if [ -s "$MASTER" ]; then
-              convert "$MASTER" -resize "${2}x${3}!" -colorspace sRGB -strip -depth 8 "PNG24:$out"
-            elif [ -n "$LAND_SRC" ]; then
-              convert "$LAND_SRC" -background black -alpha remove -alpha off \
-                -resize "${2}x${3}^" -gravity center -extent "${2}x${3}" \
-                -colorspace sRGB -strip -depth 8 "PNG24:$out"
-            else
-              convert -size "${2}x${3}" xc:'#cc0000' -gravity center -fill white \
-                -pointsize "$(( $3 / 3 ))" -annotate 0 'YouTube' \
-                -alpha off -strip -depth 8 "PNG24:$out"
-            fi
+            convert "$RUNNER_TEMP/land_flat.png" -resize "${2}x${3}" -background "$BG" -gravity center \
+              -extent "${2}x${3}" -strip -depth 8 "PNG24:$d/banner.png"
           }
           mkbanner drawable         320 180
           mkbanner drawable-mdpi    160  90
