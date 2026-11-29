@@ -87,7 +87,7 @@ jobs:
 
           # 2) Defaults: no welcome toast, "Who's watching" menu on
           patch('config.js', [
-              ("  enableWhoIsWatchingMenu: false,", "  enableWhoIsWatchingMenu: true,"),
+              ("  enableWhoIsWatchingMenu: false,", "  enableWhoIsWatchingMenu: false,"),
               ("showWelcomeToast: true,", "showWelcomeToast: false,"),
           ])
 
@@ -2097,7 +2097,7 @@ jobs:
           command -v convert >/dev/null 2>&1 || (sudo apt-get update -y && sudo apt-get install -y imagemagick)
 
           UA="Mozilla/5.0 (X11; Linux x86_64) TizenTubeBuild/1.0"
-          SQUARE_URL="https://thumb.wikimedia.org/wikipedia/commons/thumb/0/09/YouTube_full-color_icon_%282017%29.svg/3840px-YouTube_full-color_icon_%282017%29.svg.png"
+          SQUARE_URL="https://www.gstatic.com/youtube/img/promos/growth/YTP_logo_social_1200x630.png"
           LAND_URL="https://www.gstatic.com/youtube/img/promos/growth/YTP_logo_social_1200x630.png"
 
           curl -fsSL --retry 4 --retry-delay 3 -A "$UA" -o "$RUNNER_TEMP/square.png" "$SQUARE_URL" || echo "::warning::square logo download failed"
