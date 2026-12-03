@@ -12,6 +12,9 @@ name: Build TizenTube Android APK
 # Alexa sends youtube://search?query=<x>&method=play (play) or youtube://search?query=<x> (search).
 # Switches in MainActivity.java:  KEEP_WARM, KEEP_ALIVE_SERVICE (instant reopen while the app is kept in memory).
 # MINIFY_USERSCRIPT below: "0" skips minifying userScript.js.
+#
+# "Who's watching" menu is permanently OFF in this build (3 layers, see WW_JS in MainActivity.java,
+# disableWhosWatching.js patch and the requestAccountSelectorCommand patch below).
 
 on:
   workflow_dispatch:
@@ -62,7 +65,7 @@ jobs:
         with:
           node-version: 20
 
-      - name: Patch TizenTube source (settings, defaults, branding)
+      - name: Patch TizenTube source (settings, defaults, branding, Who's watching)
         run: |
           python3 - <<'PY'
           import os, sys
@@ -78,19 +81,20 @@ jobs:
                       sys.exit(1)
                   s = s.replace(a, b)
               open(p, 'w', encoding='utf-8').write(s)
-    
+
           # 1) Remove the "TizenTube settings" entry from YouTube's own settings page
           patch('ui/customYTSettings.js', [
               ('settingsObject.items.unshift(tizenTubeCategory);',
                '/* TizenTube entry intentionally removed from YouTube settings */'),
           ])
 
-          # 2) Defaults: no welcome toast ("Who's watching" menu stays OFF = TizenTube default)
+          # 2) Defaults: no welcome toast, "Who's watching" menu OFF
           patch('config.js', [
               ("showWelcomeToast: true,", "showWelcomeToast: false,"),
           ])
 
           # 3) Player settings popup: branding text + 3 new toggle items
+          #    + block every startup "Who's watching" account selector command
           patch('resolveCommand.js', [
               ("t('player.withTizenTube')", "'Ayush@8481'"),
               ("cmd?.openPopupAction?.uniqueId === 'playback-settings') {",
@@ -105,7 +109,63 @@ jobs:
                "            ttPlayerToggle(parameters);\n"
                "            break;\n"
                "        case 'SCREEN_OFF':"),
+              # Who's watching: the account selector YouTube requests on startup / first play is dropped.
+              # Exit / user-initiated (switch account) triggers are left alone.
+              ("if (cmd?.requestAccountSelectorCommand",
+               "if (cmd?.requestAccountSelectorCommand\n"
+               "                    && !configRead('enableWhoIsWatchingMenu')\n"
+               "                    && !/EXIT|USER|MANUAL|SWITCH|SETTING/i.test(String(cmd.requestAccountSelectorCommand?.identityActionContext?.eventTrigger || ''))) {\n"
+               "                    return true;\n"
+               "                }\n"
+               "                if (cmd?.requestAccountSelectorCommand"),
           ])
+
+          # 4) Who's watching: robust replacement of disableWhosWatching.js
+          #    (old one only touched entries that already existed, threw on first run and was overwritten by YouTube)
+          ww = r'''import { configChangeEmitter, configRead } from '../config.js';
+
+          const KEY = 'yt.leanback.default::recurring_actions';
+          const IDS = [
+              'startup-screen-account-selector-with-guest',
+              'startup-screen-account-selector',
+              'whos_watching_fullscreen_zero_accounts',
+              'startup-screen-signed-out-welcome-back'
+          ];
+
+          function suppress() {
+              try {
+                  if (configRead('enableWhoIsWatchingMenu')) return;
+                  let o = null;
+                  try { o = JSON.parse(localStorage[KEY]); } catch (e) {}
+                  if (!o || typeof o !== 'object') {
+                      o = { data: { data: {} }, creation: Date.now(), expiration: Date.now() + 3e11 };
+                  }
+                  o.data = o.data || {};
+                  o.data.data = o.data.data || {};
+                  const d = o.data.data;
+                  const t = Date.now() + 7 * 24 * 60 * 60 * 1000;
+                  IDS.forEach((id) => { d[id] = d[id] || {}; d[id].lastFired = t; });
+                  for (const k in d) {
+                      if (/account|whos_watching|welcome/i.test(k) && d[k]) d[k].lastFired = t;
+                  }
+                  localStorage[KEY] = JSON.stringify(o);
+              } catch (e) {}
+          }
+
+          configChangeEmitter.addEventListener('configChange', (event) => {
+              const { key } = event.detail;
+              if (key === 'enableWhoIsWatchingMenu') suppress();
+          });
+
+          suppress();
+          // YouTube writes its own in-memory copy back (page unload, periodically): put ours on top again
+          setInterval(suppress, 1500);
+          window.addEventListener('pagehide', suppress);
+          window.addEventListener('beforeunload', suppress);
+          document.addEventListener('visibilitychange', suppress);
+          '''
+          with open(os.path.join(root, 'ui', 'disableWhosWatching.js'), 'w', encoding='utf-8') as f:
+              f.write(ww)
 
           extra = r'''
 
@@ -548,13 +608,36 @@ jobs:
               // One-time preference defaults, forced on first run of this build (also on existing installs).
               // Bump the marker (tt-android-prefs-vN) to force them again.
               private static final String PREFS_JS =
-                      "try{var K='ytaf-configuration',M='tt-android-prefs-v4';"
+                      "try{var K='ytaf-configuration',M='tt-android-prefs-v5';"
                               + "if(!localStorage[M]){var c={};try{c=JSON.parse(localStorage[K])||{};}catch(e){}"
                               + "c.showWelcomeToast=false;"
+                              + "c.enableWhoIsWatchingMenu=false;"                        // "Who's watching" menu OFF
+                              + "c.permanentlyEnableWhoIsWatchingMenu=false;"
                               + "c.enableSponsorBlock=true;"                              // "Block Sponsors" ticked
                               + "c.sponsorBlockManualSkips=['intro','outro','filler'];"   // auto skip intro/outro unticked -> Skip button
                               + "c.enableHideEndScreenCards=false;"                       // "Hide endscreens" unticked
                               + "localStorage[K]=JSON.stringify(c);localStorage[M]='1';}}catch(e){}";
+
+              // "Who's watching" killer, runs at DOCUMENT START (before YouTube reads its startup state) and keeps
+              // running: YouTube decides whether to show the account menu from the "last fired" time stored in
+              // localStorage. We push that time 7 days into the future (creating the entries if they do not exist yet),
+              // re-apply it every 1.5 s and again when the page unloads (YouTube writes its own copy back then).
+              // It does nothing if the menu was switched on in TizenTube settings (enableWhoIsWatchingMenu = true).
+              private static final String WW_JS =
+                      "function ttWW(){try{var c={};try{c=JSON.parse(localStorage['ytaf-configuration'])||{};}catch(e){}"
+                              + "if(c.enableWhoIsWatchingMenu)return;"
+                              + "var K='yt.leanback.default::recurring_actions',o=null;"
+                              + "try{o=JSON.parse(localStorage[K]);}catch(e){}"
+                              + "if(!o||typeof o!=='object')o={data:{data:{}},creation:Date.now(),expiration:Date.now()+3e11};"
+                              + "o.data=o.data||{};o.data.data=o.data.data||{};"
+                              + "var d=o.data.data,t=Date.now()+6048e5,"
+                              + "ids=['startup-screen-account-selector-with-guest','startup-screen-account-selector',"
+                              + "'whos_watching_fullscreen_zero_accounts','startup-screen-signed-out-welcome-back'];"
+                              + "ids.forEach(function(i){d[i]=d[i]||{};d[i].lastFired=t;});"
+                              + "for(var k in d){if(/account|whos_watching|welcome/i.test(k)&&d[k])d[k].lastFired=t;}"
+                              + "localStorage[K]=JSON.stringify(o);}catch(e){}}"
+                              + "ttWW();setInterval(ttWW,1500);"
+                              + "window.addEventListener('pagehide',ttWW);window.addEventListener('beforeunload',ttWW);";
 
               // Snapshot of "where am I": URL + focused element + its position.
               // If BACK (Escape) does not change it, we are at the root (home) screen.
@@ -1120,6 +1203,8 @@ jobs:
                   String css = jsString(readAsset("custom.css"));
                   String privacy = readAsset("privacy.js");
                   return "(function(){if(window.__ttBoot)return;window.__ttBoot=1;"
+                          // "Who's watching" is switched off right here at document start, before any YouTube script reads its state
+                          + WW_JS
                           // decoder capabilities = the only device data the page may see (read by privacy.js)
                           + "window.__ttCaps=" + decoderCaps() + ";"
                           // device-info shims run first, before any YouTube script
@@ -1749,7 +1834,9 @@ jobs:
                 presented, so the previous video's last frame never flashes when switching videos.
              2) Mirrors the player state onto <html> as class "tt-paused" (used by custom.css to swap
                 the "now playing" equalizer between animated and static).
-             3) Tells the app when the YouTube UI is really on screen (native splash waits for this). */
+             3) Tells the app when the YouTube UI is really on screen (native splash waits for this).
+             4) Alexa "play X": when the page was opened on a video (?v=ID) it makes sure the video really starts
+                (no tap on Play needed). */
           (function () {
             var root = document.documentElement;
 
@@ -1827,6 +1914,28 @@ jobs:
                 } catch (e) {}
                 if (Date.now() - t0 > 5000) notify();
               }, 250);
+            })();
+
+            /* ---- 4) Alexa "play X": start the video by itself ----
+               The app opens https://www.youtube.com/tv?v=ID. YouTube TV may leave the player paused behind its
+               startup screen. For up to 25 s we start the <video> as soon as it can play. Stops at the first real
+               playback, so a pause done by the person afterwards is never overridden. */
+            (function () {
+              if (!/[?&]v=[A-Za-z0-9_-]{11}/.test(location.search + location.hash)) return;
+              var n = 0, iv = setInterval(function () {
+                n++;
+                try {
+                  var v = document.querySelector('video');
+                  if (v) {
+                    if (!v.paused && !v.ended && v.currentTime > 0.5) { clearInterval(iv); return; }
+                    if (v.paused && !v.ended && v.readyState >= 2) {
+                      var p = v.play();
+                      if (p && p.catch) p.catch(function () {});
+                    }
+                  }
+                } catch (e) {}
+                if (n > 50) clearInterval(iv);
+              }, 500);
             })();
           })();
           EOF_FIX
