@@ -585,6 +585,14 @@ jobs:
               //         open becomes a full cold start. Costs some RAM and shows a silent notification.
               private static final boolean KEEP_ALIVE_SERVICE = true;
 
+              // How Alexa "play X" starts the video inside the running YouTube TV page (see window.__ttPlay in fix.js):
+              //   "hash"    = YouTube's own router route #/watch?v=ID (same path as a normal tile click, so the player settings
+              //              popup keeps ALL its items), then "command", then "link" if the video still does not start.  DEFAULT
+              //   "command" = synthetic watchEndpoint command, then "link".
+              //   "link"    = load https://www.youtube.com/tv?v=ID straight away (settings complete, but YouTube may show
+              //              its "Who's watching" screen).
+              private static final String PLAY_MODE = "hash";
+
               // The splash video plays completely on every start while YouTube loads behind it. If YouTube is not on
               // screen yet when the video ends, the video's last frame stays (no black gap) until it is.
 
@@ -737,7 +745,7 @@ jobs:
                   if (p == null || web == null || destroyed) return;
                   markVoice();
                   web.evaluateJavascript("(function(){var u=" + jsString(p[3]) + ";"
-                          + "if(window.__ttPlay)window.__ttPlay(" + jsString(p[0]) + "," + jsString(p[1]) + "," + jsString(p[2]) + ",u);"
+                          + "if(window.__ttPlay)window.__ttPlay(" + jsString(p[0]) + "," + jsString(p[1]) + "," + jsString(p[2]) + ",u," + jsString(PLAY_MODE) + ");"
                           + "else location.href=u;})()", null);
               }
 
@@ -2029,11 +2037,22 @@ jobs:
                 if (n > 50) clearInterval(iv);
               }, 500);
             })();
-            /* ---- 5) in-page play (Alexa "play X"): same as choosing the video by hand ----
-               Called by the app once the YouTube TV UI is up. Uses YouTube's own command router with a watchEndpoint, so the page is
-               NOT reloaded (a ?v=ID deep link makes YouTube show its startup "Who's watching" screen). If the video does not start,
-               the command is sent once more after 8 s; only after 22 s, or when no router exists, the deep link is loaded. */
-            window.__ttPlay = function (id, list, t, fallback) {
+            /* ---- 5) in-page play (Alexa "play X") ----
+               Called by the app once the YouTube TV UI is up. The page is NOT reloaded (a ?v=ID deep link is a fresh page start and
+               YouTube answers it with its startup "Who's watching" screen). Ways to start the video, tried in this order (mode "hash"):
+                 hash    : location.hash = '/watch?v=ID'   YouTube's own router route, the one a tile click ends up on. The player gets
+                                                           the full context, so the settings popup (quality, captions, speed ...) is complete.
+                 command : router.resolveCommand({watchEndpoint})   synthetic command, can lack context.
+                 link    : location.href = deep link        last resort.
+               A step is considered done when the NEW video (its id is in the address) is really playing. */
+            window.__ttPlay = function (id, list, t, fallback, mode) {
+              var steps = mode === 'link' ? ['link'] : mode === 'command' ? ['command', 'link'] : ['hash', 'command', 'link'];
+              var si = 0;
+
+              function playing() {
+                var v = document.querySelector('video');
+                return !!(v && !v.paused && v.currentTime > 0.3 && location.href.indexOf(id) > -1);
+              }
               function inst() {
                 var y = window._yttv;
                 if (!y) return null;
@@ -2042,32 +2061,51 @@ jobs:
                 }
                 return null;
               }
-              function go() {
+              function viaHash() {
+                try {
+                  location.hash = '/watch?v=' + id + (list ? '&list=' + list : '') + (t ? '&t=' + t : '');
+                  return true;
+                } catch (e) { return false; }
+              }
+              function viaCommand() {
                 var i = inst();
                 if (!i) return false;
                 try {
                   var w = { videoId: id };
                   if (list) w.playlistId = list;
                   if (t) w.startTimeSeconds = +t;
-                  i.resolveCommand({ watchEndpoint: w });
+                  i.resolveCommand({
+                    commandMetadata: { webCommandMetadata: { url: '/watch?v=' + id, webPageType: 'WEB_PAGE_TYPE_WATCH', rootVe: 3832 } },
+                    watchEndpoint: w
+                  });
                   return true;
                 } catch (e) { return false; }
               }
-              function watch() {
+              // wait until the new video plays; nudge play() if it is loaded but paused; after ms run the next step
+              function wait(ms) {
                 var k = 0, iv = setInterval(function () {
                   k++;
+                  if (playing()) { clearInterval(iv); return; }
                   var v = document.querySelector('video');
-                  if (v && !v.paused && v.currentTime > 0.3) { clearInterval(iv); return; }
-                  if (v && v.paused && !v.ended && v.readyState >= 2 && k > 6) { try { v.play(); } catch (e) {} }
-                  if (k === 16) go();
-                  if (k > 44) { clearInterval(iv); location.href = fallback; }
+                  if (v && v.paused && !v.ended && v.readyState >= 2 && k > 6 && location.href.indexOf(id) > -1) { try { v.play(); } catch (e) {} }
+                  if (k * 500 >= ms) { clearInterval(iv); next(); }
                 }, 500);
               }
-              var n = 0, w0 = setInterval(function () {
-                n++;
-                if (go()) { clearInterval(w0); watch(); }
-                else if (n > 40) { clearInterval(w0); location.href = fallback; }
-              }, 250);
+              function next() {
+                var s = steps[si++];
+                if (!s || s === 'link') { location.href = fallback; return; }
+                if (s === 'hash') {
+                  if (!viaHash()) return next();
+                  wait(7000);
+                } else {                                           // command: the router may still be starting, give it up to 10 s
+                  var n = 0, w0 = setInterval(function () {
+                    n++;
+                    if (viaCommand()) { clearInterval(w0); wait(9000); }
+                    else if (n > 40) { clearInterval(w0); next(); }
+                  }, 250);
+                }
+              }
+              next();
             };
           })();
           EOF_FIX
