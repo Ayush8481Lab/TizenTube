@@ -13,6 +13,13 @@ name: Build TizenTube Android APK
 # Switches in MainActivity.java:  KEEP_WARM, KEEP_ALIVE_SERVICE (instant reopen while the app is kept in memory).
 # MINIFY_USERSCRIPT below: "0" skips minifying userScript.js.
 #
+# DEBUG: the app has a red "CAP" button (top right, touch) and the remote MENU / INFO key. It opens a panel with:
+# the intents Alexa really sent (data + extras), how the app read them, the page URL, the request headers the WebView
+# sent to YouTube, YouTube's own commands (account selector!) and the localStorage state. Saved to
+# <app files dir>/cap.txt (adb pull /sdcard/Android/data/com.amazon.firetv.youtube/files/cap.txt),
+# copied to the clipboard and written to logcat (adb logcat -s TTCAP). Set DEBUG=false in MainActivity.java to remove it.
+# Trigger without a remote:  adb shell input keyevent 82
+#
 # "Who's watching" menu is permanently OFF in this build (3 layers, see WW_JS in MainActivity.java,
 # disableWhosWatching.js patch and the requestAccountSelectorCommand patch below).
 
@@ -109,15 +116,12 @@ jobs:
                "            ttPlayerToggle(parameters);\n"
                "            break;\n"
                "        case 'SCREEN_OFF':"),
-              # Who's watching: the account selector YouTube requests on startup / first play is dropped.
-              # Exit / user-initiated (switch account) triggers are left alone.
-              ("if (cmd?.requestAccountSelectorCommand",
-               "if (cmd?.requestAccountSelectorCommand\n"
-               "                    && !configRead('enableWhoIsWatchingMenu')\n"
-               "                    && !/EXIT|USER|MANUAL|SWITCH|SETTING/i.test(String(cmd.requestAccountSelectorCommand?.identityActionContext?.eventTrigger || ''))) {\n"
-               "                    return true;\n"
-               "                }\n"
-               "                if (cmd?.requestAccountSelectorCommand"),
+              # Debug log + Who's watching guard. The helpers __ttDbg / __ttBlockAcc / __ttLog are defined in the
+              # app's boot script (DBG_JS in MainActivity.java) and run on every YouTube command.
+              ("if (cmd.setClientSettingEndpoint) {",
+               "try { if (window.__ttDbg) window.__ttDbg(cmd); } catch (e) {}\n"
+               "                if (window.__ttBlockAcc && window.__ttBlockAcc(cmd)) return true;\n"
+               "                if (cmd.setClientSettingEndpoint) {"),
           ])
 
           # 4) Who's watching: robust replacement of disableWhosWatching.js
@@ -520,9 +524,13 @@ jobs:
           package com.local.tizentube;
 
           import android.app.Activity;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
           import android.content.Intent;
           import android.graphics.Bitmap;
           import android.graphics.Color;
+          import android.graphics.Typeface;
           import android.media.MediaCodecInfo;
           import android.media.MediaCodecList;
           import android.media.MediaPlayer;
@@ -531,6 +539,7 @@ jobs:
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
+          import android.util.Log;
           import android.view.Gravity;
           import android.view.KeyEvent;
           import android.view.View;
@@ -550,13 +559,20 @@ jobs:
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import android.widget.FrameLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
           import android.widget.Toast;
           import android.widget.VideoView;
 
           import androidx.webkit.WebViewCompat;
           import androidx.webkit.WebViewFeature;
 
+          import org.json.JSONObject;
+          import org.json.JSONTokener;
+
           import java.io.ByteArrayInputStream;
+          import java.io.File;
+          import java.io.FileOutputStream;
           import java.io.ByteArrayOutputStream;
           import java.io.InputStream;
           import java.net.HttpURLConnection;
@@ -639,7 +655,28 @@ jobs:
                               + "ttWW();setInterval(ttWW,1500);"
                               + "window.addEventListener('pagehide',ttWW);window.addEventListener('beforeunload',ttWW);";
 
-              // Snapshot of "where am I": URL + focused element + its position.
+              // Debug + guard helpers, defined at document start. __ttDbg logs YouTube's own commands (account selector, popups,
+          // signals, watch endpoints) to the CAP panel; __ttBlockAcc drops the "Who's watching" account selector.
+          private static final String DBG_JS =
+                  "window.__ttLog=function(m){try{TTAndroid.log(String(m));}catch(e){}};"
+                          + "window.__ttDbg=function(c){try{if(!c||typeof c!=='object')return;var x=Object.keys(c).join(',');"
+                          + "var e=c.openPopupAction&&c.openPopupAction.uniqueId,s=c.signalAction&&c.signalAction.signal,a=c.requestAccountSelectorCommand;"
+                          + "if(a||e||s||/account|whoswatching|profile|startup|identity|watchEndpoint|navigationEndpoint/i.test(x))"
+                          + "window.__ttLog('CMD '+x.slice(0,160)+(e?' popup='+e:'')+(s?' signal='+s:'')"
+                          + "+(a?' ACCOUNT_SELECTOR trigger='+(a.identityActionContext&&a.identityActionContext.eventTrigger):''));}catch(e){}};"
+                          + "window.__ttBlockAcc=function(c){try{var cfg={};try{cfg=JSON.parse(localStorage['ytaf-configuration'])||{};}catch(e){}"
+                          + "if(cfg.enableWhoIsWatchingMenu||!c||typeof c!=='object')return false;"
+                          + "var a=c.requestAccountSelectorCommand;"
+                          + "if(a){var tr=String((a.identityActionContext&&a.identityActionContext.eventTrigger)||'');"
+                          + "if(/EXIT|USER|MANUAL|SWITCH|SETTING/i.test(tr))return false;"
+                          + "window.__ttLog('BLOCKED requestAccountSelectorCommand trigger='+tr);return true;}"
+                          + "var vu=0;try{vu=+localStorage['tt-voice-until']||0;}catch(e){}"
+                          + "if(Date.now()<vu){var e=c.openPopupAction&&c.openPopupAction.uniqueId,s=c.signalAction&&c.signalAction.signal;"
+                          + "if((e&&/account|whos|profile/i.test(e))||(s&&/ACCOUNT|WHOS/i.test(s))){"
+                          + "window.__ttLog('BLOCKED (voice window) popup='+e+' signal='+s);return true;}}"
+                          + "return false;}catch(e){return false;}};";
+
+          // Snapshot of "where am I": URL + focused element + its position.
               // If BACK (Escape) does not change it, we are at the root (home) screen.
               private static final String SNAP_JS =
                       "(function(){try{var a=document.activeElement,f=document.querySelector('.zylon-focus'),"
@@ -673,7 +710,274 @@ jobs:
               private boolean backLongHandled = false;
               private long lastExitHint = 0;
 
-              // ------------------------------------------------------------------ lifecycle
+              // ------------------------------------------------------------------ DEBUG / CAP + in-page play
+
+          // true = red "CAP" button (top right, touch) and remote MENU / INFO key open the capture panel (see header of the workflow).
+          private static final boolean DEBUG = true;
+
+          private final java.util.ArrayList<String> dbgLog = new java.util.ArrayList<>();
+          private final java.util.ArrayList<String> reqLog = new java.util.ArrayList<>();
+          private final java.util.ArrayList<String> intentLog = new java.util.ArrayList<>();
+          private volatile String lastParsed = "-";
+          private FrameLayout capPanel;
+          private ScrollView capScroll;
+          private TextView capText;
+          private TextView capBtn;
+          private boolean capShown = false;
+
+          // Alexa "play X": the video is started INSIDE the already running YouTube TV page (same as picking it by hand),
+          // not by loading a ?v=ID deep link. Deep links make YouTube show its startup "Who's watching" screen.
+          private volatile boolean tvReady = false;      // YouTube TV UI is on screen (fix.js reported it) for the CURRENT page
+          private String[] pendingPlay = null;           // {videoId, playlistId, startSeconds, fallbackDeepLink}
+
+          private static String ts() {
+              return String.format(Locale.US, "%1$tT.%1$tL", new java.util.Date());
+          }
+
+          private static String cut(String s, int n) {
+              if (s == null) return "null";
+              return s.length() <= n ? s : s.substring(0, n) + "...(" + s.length() + ")";
+          }
+
+          private void dbg(String s) {
+              if (!DEBUG) return;
+              synchronized (dbgLog) {
+                  dbgLog.add(ts() + " " + s);
+                  while (dbgLog.size() > 250) dbgLog.remove(0);
+              }
+              try { Log.i("TTCAP", s); } catch (Throwable ignored) { }
+          }
+
+          /** Remembers the request headers the WebView really sends to YouTube (main page + youtubei API calls). */
+          private void logRequest(WebResourceRequest r) {
+              try {
+                  String host = r.getUrl().getHost();
+                  if (host == null || !host.endsWith("youtube.com")) return;
+                  String path = r.getUrl().getPath() == null ? "" : r.getUrl().getPath();
+                  boolean main = r.isForMainFrame();
+                  if (!main && !path.startsWith("/youtubei") && !path.equals("/tv")) return;
+                  StringBuilder sb = new StringBuilder();
+                  sb.append(ts()).append(main ? " [MAIN] " : " [sub] ").append(r.getMethod()).append(' ').append(cut(r.getUrl().toString(), 400));
+                  Map<String, String> h = r.getRequestHeaders();
+                  if (h != null) {
+                      for (Map.Entry<String, String> e : h.entrySet()) {
+                          sb.append("\n      ").append(e.getKey()).append(": ").append(cut(e.getValue(), 200));
+                      }
+                  }
+                  synchronized (reqLog) {
+                      reqLog.add(sb.toString());
+                      while (reqLog.size() > 40) reqLog.remove(0);
+                  }
+              } catch (Throwable ignored) { }
+          }
+
+          @SuppressWarnings("deprecation")
+          private String dumpIntent(Intent in) {
+              if (in == null) return "null";
+              StringBuilder sb = new StringBuilder();
+              sb.append("action=").append(in.getAction())
+                      .append("\n      data=").append(in.getDataString())
+                      .append("\n      type=").append(in.getType()).append(" categories=").append(in.getCategories())
+                      .append("\n      component=").append(in.getComponent()).append(" package=").append(in.getPackage())
+                      .append(" flags=0x").append(Integer.toHexString(in.getFlags()));
+              try { if (Build.VERSION.SDK_INT >= 22) sb.append("\n      referrer=").append(getReferrer()); } catch (Throwable ignored) { }
+              Bundle ex = in.getExtras();
+              if (ex == null) {
+                  sb.append("\n      extras=none");
+              } else {
+                  try {
+                      for (String k : ex.keySet()) {
+                          Object v = ex.get(k);
+                          sb.append("\n      extra ").append(k).append(" = ").append(cut(String.valueOf(v), 300))
+                                  .append("  (").append(v == null ? "null" : v.getClass().getSimpleName()).append(')');
+                      }
+                  } catch (Throwable t) {
+                      sb.append("\n      extras unreadable: ").append(t);
+                  }
+              }
+              return sb.toString();
+          }
+
+          private void noteIntent(String where, Intent in) {
+              String d = where + " " + dumpIntent(in);
+              synchronized (intentLog) {
+                  intentLog.add(ts() + " " + d);
+                  while (intentLog.size() > 6) intentLog.remove(0);
+              }
+              dbg("INTENT " + where + " data=" + (in == null ? "null" : in.getDataString()));
+          }
+
+          private boolean tvLoaded() {
+              try {
+                  String u = web.getUrl();
+                  return u != null && u.startsWith("https://www.youtube.com/tv") && !offlineShown;
+              } catch (Throwable t) {
+                  return false;
+              }
+          }
+
+          /** A video / playlist link or the first search hit: play it in the running page (cold start: home first, then play). */
+          private void openVideo(String tvUrl) {
+              Uri u = Uri.parse(tvUrl);
+              String id = u.getQueryParameter("v");
+              if (id == null) {                                    // playlist only: no in-page route, use the deep link
+                  dbg("OPEN deep link (no video id): " + tvUrl);
+                  loadTv(tvUrl);
+                  return;
+              }
+              String list = u.getQueryParameter("list");
+              String t = u.getQueryParameter("t");
+              pendingPlay = new String[]{id, list == null ? "" : list, t == null ? "" : t.replace("s", ""), tvUrl};
+              if (tvReady && tvLoaded()) {
+                  dbg("OPEN in-page (app already loaded) id=" + id);
+                  runPendingPlay();
+              } else {
+                  dbg("OPEN cold: home first, then in-page play id=" + id);
+                  offlineShown = false;
+                  tvReady = false;
+                  web.loadUrl(START_URL);
+                  ui.postDelayed(() -> {
+                      if (pendingPlay != null && !destroyed) {
+                          dbg("PLAY page never reported ready, forcing");
+                          runPendingPlay();
+                      }
+                  }, 20000);
+              }
+          }
+
+          private void runPendingPlay() {
+              final String[] p = pendingPlay;
+              pendingPlay = null;
+              if (p == null || web == null || destroyed) return;
+              String js = "(function(){var u=" + jsString(p[3]) + ";"
+                      + "try{localStorage['tt-voice-until']=String(Date.now()+60000);}catch(e){}"
+                      + "if(window.__ttPlay)window.__ttPlay(" + jsString(p[0]) + "," + jsString(p[1]) + "," + jsString(p[2]) + ",u);"
+                      + "else location.href=u;})()";
+              dbg("PLAY run id=" + p[0] + " list=" + p[1] + " t=" + p[2]);
+              web.evaluateJavascript(js, null);
+          }
+
+          private void setupCap() {
+              if (!DEBUG) return;
+              capBtn = new TextView(this);
+              capBtn.setText("CAP");
+              capBtn.setTextColor(Color.WHITE);
+              capBtn.setTextSize(13);
+              capBtn.setPadding(26, 10, 26, 10);
+              capBtn.setBackgroundColor(0xAAB00000);
+              capBtn.setFocusable(false);
+              capBtn.setClickable(true);
+              capBtn.setOnClickListener(v -> toggleCap());
+              FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+              lp.setMargins(0, 12, 12, 0);
+              root.addView(capBtn, lp);
+          }
+
+          private void toggleCap() {
+              if (capShown) { hideCap(); return; }
+              if (web == null) return;
+              final String js = "(function(){try{var o={};o.href=location.href;o.referrer=document.referrer;o.title=document.title;"
+                      + "try{o.config=localStorage['ytaf-configuration'];}catch(e){}"
+                      + "try{o.recurring_actions=localStorage['yt.leanback.default::recurring_actions'];}catch(e){}"
+                      + "try{o.voice_until=localStorage['tt-voice-until'];}catch(e){}"
+                      + "var v=document.querySelector('video');"
+                      + "o.video=v?('paused='+v.paused+' time='+v.currentTime+' ready='+v.readyState+' src='+String(v.currentSrc||'').slice(0,90)):'no <video>';"
+                      + "o.yttv=!!window._yttv;"
+                      + "return JSON.stringify(o);}catch(e){return JSON.stringify({err:String(e)});}})()";
+              web.evaluateJavascript(js, r -> showCap(parsePage(r)));
+          }
+
+          private static String parsePage(String raw) {
+              try {
+                  Object s = new JSONTokener(raw).nextValue();
+                  JSONObject o = new JSONObject(String.valueOf(s));
+                  StringBuilder sb = new StringBuilder();
+                  java.util.Iterator<String> it = o.keys();
+                  while (it.hasNext()) {
+                      String k = it.next();
+                      sb.append("  ").append(k).append(" = ").append(cut(o.optString(k), 1800)).append('\n');
+                  }
+                  return sb.toString();
+              } catch (Throwable t) {
+                  return "  (page state unreadable: " + t + ") raw=" + cut(raw, 500) + "\n";
+              }
+          }
+
+          private void showCap(String page) {
+              StringBuilder sb = new StringBuilder();
+              sb.append("[WEBVIEW]\n  url      = ").append(web.getUrl())
+                      .append("\n  original = ").append(web.getOriginalUrl())
+                      .append("\n  tvReady=").append(tvReady).append(" pageReady=").append(pageReady)
+                      .append(" offline=").append(offlineShown).append(" docStartInjected=").append(docStartInjected)
+                      .append(" pendingPlay=").append(pendingPlay != null)
+                      .append("\n  UA = ").append(web.getSettings().getUserAgentString()).append("\n\n");
+              sb.append("[PAGE (inside YouTube)]\n").append(page).append('\n');
+              sb.append("[LAST INTENTS: what Alexa / the remote really sent]\n");
+              synchronized (intentLog) {
+                  for (String s : intentLog) sb.append("  ").append(s).append("\n\n");
+                  if (intentLog.isEmpty()) sb.append("  none\n\n");
+              }
+              sb.append("[HOW THE APP READ THE LAST INTENT]\n  ").append(lastParsed).append("\n\n");
+              sb.append("[REQUEST HEADERS the WebView sent: main page + youtubei, newest last]\n");
+              synchronized (reqLog) {
+                  for (String s : reqLog) sb.append("  ").append(s).append("\n");
+                  if (reqLog.isEmpty()) sb.append("  none\n");
+              }
+              sb.append("\n[EVENT LOG  (JS = from the YouTube page: commands incl. ACCOUNT_SELECTOR, BLOCKED, PLAY)]\n");
+              synchronized (dbgLog) {
+                  for (String s : dbgLog) sb.append("  ").append(s).append("\n");
+              }
+              final String body = sb.toString();
+
+              String saved;
+              try {
+                  File f = new File(getExternalFilesDir(null), "cap.txt");
+                  try (FileOutputStream o = new FileOutputStream(f)) { o.write(body.getBytes(StandardCharsets.UTF_8)); }
+                  saved = f.getAbsolutePath();
+              } catch (Throwable t) {
+                  saved = "(not saved: " + t + ")";
+              }
+              try {
+                  ClipboardManager cb = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                  if (cb != null) cb.setPrimaryClip(ClipData.newPlainText("TTCAP", body));
+              } catch (Throwable ignored) { }
+              for (int i = 0; i < body.length(); i += 3000) {
+                  try { Log.i("TTCAP", body.substring(i, Math.min(body.length(), i + 3000))); } catch (Throwable ignored) { }
+              }
+
+              final String text = "=== TT CAP " + ts() + "   (UP/DOWN scroll, BACK or OK closes) ===\n"
+                      + "saved: " + saved + "\n(also on the clipboard; logcat tag TTCAP)\n\n" + body;
+              if (capPanel == null) {
+                  capScroll = new ScrollView(this);
+                  capScroll.setBackgroundColor(0xF2000000);
+                  capScroll.setFocusable(false);
+                  capText = new TextView(this);
+                  capText.setTextColor(0xFFE6E6E6);
+                  capText.setTypeface(Typeface.MONOSPACE);
+                  capText.setTextSize(11);
+                  capText.setPadding(24, 20, 24, 20);
+                  capScroll.addView(capText);
+                  capPanel = new FrameLayout(this);
+                  capPanel.addView(capScroll, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  root.addView(capPanel, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+              }
+              capText.setText(text);
+              capPanel.setVisibility(View.VISIBLE);
+              capScroll.scrollTo(0, 0);
+              capShown = true;
+              if (capBtn != null) capBtn.bringToFront();
+          }
+
+          private void hideCap() {
+              capShown = false;
+              if (capPanel != null) capPanel.setVisibility(View.GONE);
+              if (web != null) web.requestFocus();
+          }
+
+          // ------------------------------------------------------------------ lifecycle
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -696,6 +1000,8 @@ jobs:
                   // plain launch (remote YouTube button, launcher icon) -> home; a video link or a voice search -> that video.
                   // Handled in onBootReady() as soon as the worker is done.
                   launchIntent = getIntent();
+                  noteIntent("LAUNCH", launchIntent);
+                  setupCap();
                   setIntent(new Intent(Intent.ACTION_MAIN));   // a later recreate() must not replay the request
 
                   // 3) Creating the WebView blocks the UI thread for a while. It starts as soon as the splash video has put its
@@ -964,6 +1270,7 @@ jobs:
                       // gets the bundled Premium wordmark instead. Works no matter how YouTube references it.
                       @Override
                       public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          if (DEBUG) logRequest(r);
                           try {
                               // Old WebViews without document-start scripts: write the boot script into the page HTML itself,
                               // so ad blocking + privacy shims still run BEFORE YouTube's own scripts.
@@ -992,6 +1299,8 @@ jobs:
 
                       @Override
                       public void onPageStarted(WebView v, String url, Bitmap favicon) {
+                          tvReady = false;
+                          dbg("PAGE START " + url);
                           if (url != null && url.contains("youtube.com")) {
                               offlineShown = false;
                               if (!docStartInjected) {
@@ -1205,6 +1514,7 @@ jobs:
                   return "(function(){if(window.__ttBoot)return;window.__ttBoot=1;"
                           // "Who's watching" is switched off right here at document start, before any YouTube script reads its state
                           + WW_JS
+                          + DBG_JS
                           // decoder capabilities = the only device data the page may see (read by privacy.js)
                           + "window.__ttCaps=" + decoderCaps() + ";"
                           // device-info shims run first, before any YouTube script
@@ -1302,6 +1612,7 @@ jobs:
               @Override
               protected void onNewIntent(Intent intent) {
                   super.onNewIntent(intent);
+                  noteIntent("NEW", intent);
                   setIntent(intent);
                   if (splash != null && !splashDone) endSplash();
                   if (!bootReady) {
@@ -1326,8 +1637,10 @@ jobs:
                   } catch (Throwable t) {
                   }
 
+                  lastParsed = "cold=" + cold + " url=" + c.url + " query=" + c.query + " play=" + c.play;
+                  dbg("ROUTE " + lastParsed);
                   if (c.url != null) {
-                      loadTv(c.url);
+                      openVideo(c.url);
                   } else if (c.query != null) {
                       if (c.play) resolveAndPlay(c.query, cold);
                       else loadTv(SEARCH_URL_FMT + encode(c.query));
@@ -1611,8 +1924,9 @@ jobs:
                       final String target = direct != null ? direct : (id != null ? TV_BASE + "?v=" + id : null);
                       ui.post(() -> {
                           if (isFinishing() || destroyed || web == null) return;
+                          dbg("SEARCH \"" + query + "\" -> " + target);
                           if (target != null) {
-                              loadTv(target);
+                              openVideo(target);
                           } else {
                               // nothing found to play: fall back to the search results page so the person still sees something
                               Toast.makeText(MainActivity.this, "No video found for: " + query, Toast.LENGTH_LONG).show();
@@ -1682,6 +1996,27 @@ jobs:
                       return true;
                   }
 
+                  if (DEBUG) {
+                      if (capShown) {
+                          if (down) {
+                              if (k == KeyEvent.KEYCODE_DPAD_DOWN) capScroll.smoothScrollBy(0, 400);
+                              else if (k == KeyEvent.KEYCODE_DPAD_UP) capScroll.smoothScrollBy(0, -400);
+                              else if (k == KeyEvent.KEYCODE_DPAD_RIGHT || k == KeyEvent.KEYCODE_PAGE_DOWN) capScroll.smoothScrollBy(0, 1500);
+                              else if (k == KeyEvent.KEYCODE_DPAD_LEFT || k == KeyEvent.KEYCODE_PAGE_UP) capScroll.smoothScrollBy(0, -1500);
+                              else if (k == KeyEvent.KEYCODE_BACK || k == KeyEvent.KEYCODE_MENU || k == KeyEvent.KEYCODE_INFO
+                                      || k == KeyEvent.KEYCODE_DPAD_CENTER || k == KeyEvent.KEYCODE_ENTER) {
+                                  if (k == KeyEvent.KEYCODE_BACK) backLongHandled = true;   // the matching key-up must not act as BACK
+                                  hideCap();
+                              }
+                          }
+                          return true;
+                      }
+                      if (k == KeyEvent.KEYCODE_MENU || k == KeyEvent.KEYCODE_INFO) {
+                          if (down && e.getRepeatCount() == 0) toggleCap();
+                          return true;
+                      }
+                  }
+
                   // Remote colour buttons -> Tizen colour key codes used by TizenTube (settings, speed, ...)
                   int tizenCode = 0;
                   if (k == KeyEvent.KEYCODE_PROG_RED) tizenCode = 403;
@@ -1738,6 +2073,7 @@ jobs:
 
               @Override
               public void onBackPressed() {
+                  if (capShown) { hideCap(); return; }
                   // Touch / gesture back: ignored while the splash video plays, may exit while only waiting for YouTube
                   if (splash != null && !splashDone) {
                       if (videoDone) exitApp();
@@ -1769,10 +2105,21 @@ jobs:
                       });
                   }
 
+                  /** Debug lines from the YouTube page (CAP panel). */
+                  @JavascriptInterface
+                  public void log(String s) {
+                      dbg("JS " + s);
+                  }
+
                   /** Called by fix.js once YouTube's UI is really on screen: lets the native splash go away. */
                   @JavascriptInterface
                   public void ready() {
-                      ui.post(MainActivity.this::markPageReady);
+                      ui.post(() -> {
+                          tvReady = true;
+                          dbg("PAGE READY (YouTube TV UI on screen)");
+                          markPageReady();
+                          if (pendingPlay != null) ui.postDelayed(MainActivity.this::runPendingPlay, 700);
+                      });
                   }
 
               }
@@ -1937,6 +2284,51 @@ jobs:
                 if (n > 50) clearInterval(iv);
               }, 500);
             })();
+            /* ---- 5) in-page play (Alexa "play X"): same as choosing the video by hand ----
+               Called by the app once the YouTube TV UI is up. Uses YouTube's own command router with a watchEndpoint, so the page is
+               NOT reloaded (a ?v=ID deep link makes YouTube show its startup "Who's watching" screen). If the router is not found
+               or nothing plays within 12 s, the deep link is loaded as before (fallback). */
+            window.__ttPlay = function (id, list, t, fallback) {
+              var n = 0, done = false;
+              function dbg(m) { try { window.__ttLog && window.__ttLog(m); } catch (e) {} }
+              function fall(why) {
+                if (done) return;
+                done = true;
+                dbg('PLAY fallback to deep link: ' + why);
+                location.href = fallback;
+              }
+              function inst() {
+                var y = window._yttv;
+                if (!y) return null;
+                for (var k in y) {
+                  if (y[k] && y[k].instance && y[k].instance.resolveCommand) return y[k].instance;
+                }
+                return null;
+              }
+              var iv = setInterval(function () {
+                n++;
+                var i = inst();
+                if (!i) {
+                  if (n > 40) { clearInterval(iv); fall('no command router after 10 s'); }
+                  return;
+                }
+                clearInterval(iv);
+                try {
+                  var w = { videoId: id };
+                  if (list) w.playlistId = list;
+                  if (t) w.startTimeSeconds = +t;
+                  dbg('PLAY resolveCommand watchEndpoint ' + id);
+                  i.resolveCommand({ watchEndpoint: w });
+                } catch (e) { fall('resolveCommand threw ' + e); return; }
+                var k = 0, v2 = setInterval(function () {
+                  k++;
+                  var v = document.querySelector('video');
+                  if (v && !v.paused && v.currentTime > 0.3) { clearInterval(v2); done = true; dbg('PLAY ok, video is playing'); return; }
+                  if (v && v.paused && !v.ended && v.readyState >= 2 && k > 6) { try { v.play(); } catch (e) {} }
+                  if (k > 24) { clearInterval(v2); fall('no playback after 12 s'); }
+                }, 500);
+              }, 250);
+            };
           })();
           EOF_FIX
 
